@@ -22,6 +22,8 @@ class EncounterResource extends JsonResource
             'department' => new DepartmentResource($this->whenLoaded('department')),
             'doctor_id' => $this->doctor_id,
             'doctor' => new UserResource($this->whenLoaded('doctor')),
+            'nurse_id' => $this->nurse_id,
+            'nurse' => new UserResource($this->whenLoaded('nurse')),
             'appointment_id' => $this->appointment_id,
             'appointment' => new AppointmentResource($this->whenLoaded('appointment')),
             'type' => $this->type,

@@ -5,6 +5,7 @@ namespace App\Http\Controllers\Api\V1;
 use App\Domains\Accounting\Models\Account;
 use App\Domains\Accounting\Models\Expense;
 use App\Domains\Accounting\Models\JournalEntry;
+use App\Domains\Accounting\Models\PaymentMethod;
 use App\Http\Controllers\Controller;
 use App\Support\Http\ApiResponse;
 use App\Support\Sequences\SequenceService;
@@ -16,35 +17,43 @@ use Illuminate\Validation\ValidationException;
 
 class ExpenseController extends Controller
 {
-    private const PAYMENT_ACCOUNTS = [
-        'cash' => '1011',
-        'bank' => '1012',
-        'card' => '1012',
-    ];
-
     public function __construct(private readonly SequenceService $sequences) {}
+
+    /**
+     * @return array<int, int>
+     */
+    private function leafExpenseAccountIds(): array
+    {
+        $parentIds = Account::query()
+            ->whereNotNull('parent_id')
+            ->pluck('parent_id')
+            ->unique()
+            ->all();
+
+        return Account::query()
+            ->where('type', 'expense')
+            ->where('is_active', true)
+            ->whereNotIn('id', $parentIds)
+            ->orderBy('code')
+            ->pluck('id')
+            ->all();
+    }
 
     private function paymentAccount(string $method): Account
     {
-        $code = self::PAYMENT_ACCOUNTS[$method] ?? null;
-        if (! $code) {
-            throw ValidationException::withMessages([
-                'payment_method' => ['Unsupported payment method.'],
-            ]);
-        }
-
-        $account = Account::query()
-            ->where('code', $code)
+        $paymentMethod = PaymentMethod::query()
+            ->with('account:id,code,name_ar,name_en,type,is_active')
+            ->where('code', $method)
             ->where('is_active', true)
             ->first();
 
-        if (! $account) {
+        if (! $paymentMethod || ! $paymentMethod->account || ! $paymentMethod->account->is_active) {
             throw ValidationException::withMessages([
-                'payment_method' => ['The payment account is not configured.'],
+                'payment_method' => ['The selected payment method has no active account in the chart of accounts.'],
             ]);
         }
 
-        return $account;
+        return $paymentMethod->account;
     }
 
     private function postedJournal(Expense $expense): ?JournalEntry
@@ -132,15 +141,17 @@ class ExpenseController extends Controller
             'account_id' => [
                 'required',
                 'integer',
-                Rule::exists('accounts', 'id')->where(fn ($query) => $query
-                    ->where('type', 'expense')
-                    ->where('is_active', true)),
+                Rule::in($this->leafExpenseAccountIds()),
             ],
             'amount' => ['required', 'numeric', 'min:0.01'],
             'expense_date' => ['required', 'date'],
             'description' => ['nullable', 'string', 'max:500'],
             'receipt' => ['nullable', 'string', 'max:255'],
-            'payment_method' => ['required', 'in:cash,bank,card'],
+            'payment_method' => [
+                'required',
+                'string',
+                Rule::exists('payment_methods', 'code')->where(fn ($query) => $query->where('is_active', true)),
+            ],
             'is_approved' => ['nullable', 'boolean'],
         ]);
 
@@ -170,15 +181,17 @@ class ExpenseController extends Controller
             'account_id' => [
                 'sometimes',
                 'integer',
-                Rule::exists('accounts', 'id')->where(fn ($query) => $query
-                    ->where('type', 'expense')
-                    ->where('is_active', true)),
+                Rule::in($this->leafExpenseAccountIds()),
             ],
             'amount' => ['sometimes', 'numeric', 'min:0.01'],
             'expense_date' => ['sometimes', 'date'],
             'description' => ['sometimes', 'nullable', 'string', 'max:500'],
             'receipt' => ['sometimes', 'nullable', 'string', 'max:255'],
-            'payment_method' => ['sometimes', 'in:cash,bank,card'],
+            'payment_method' => [
+                'sometimes',
+                'string',
+                Rule::exists('payment_methods', 'code')->where(fn ($query) => $query->where('is_active', true)),
+            ],
             'is_approved' => ['sometimes', 'boolean'],
         ]);
 

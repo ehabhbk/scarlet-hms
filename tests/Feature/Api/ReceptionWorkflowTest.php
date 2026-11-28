@@ -1,0 +1,214 @@
+<?php
+
+namespace Tests\Feature\Api;
+
+use App\Domains\Accounting\Models\JournalEntry;
+use App\Domains\Accounting\Models\PaymentMethod;
+use App\Domains\Encounters\Models\Encounter;
+use App\Domains\Identity\Models\User;
+use App\Domains\Insurance\Models\InsuranceProvider;
+use App\Domains\Laboratory\Models\LabTest;
+use App\Domains\Radiology\Models\RadiologyStudy;
+use App\Domains\Reception\Models\ReceptionShift;
+use App\Domains\Reception\Models\ReceptionVisit;
+use App\Domains\Services\Models\Service;
+use App\Domains\Settings\Models\Setting;
+use Database\Seeders\CatalogSeeder;
+use Database\Seeders\ChartOfAccountsSeeder;
+use Database\Seeders\PaymentMethodSeeder;
+use Database\Seeders\SettingSeeder;
+use Database\Seeders\UserSeeder;
+use Laravel\Sanctum\Sanctum;
+
+class ReceptionWorkflowTest extends ApiTestCase
+{
+    protected InsuranceProvider $provider;
+
+    protected User $doctor;
+
+    protected User $nurse;
+
+    protected function setUp(): void
+    {
+        parent::setUp();
+
+        $this->seed([
+            SettingSeeder::class,
+            ChartOfAccountsSeeder::class,
+            PaymentMethodSeeder::class,
+            UserSeeder::class,
+            CatalogSeeder::class,
+        ]);
+
+        $this->provider = InsuranceProvider::create([
+            'code' => 'TMPINS',
+            'name' => 'Temporary Insurer',
+            'coverage_percent' => 50,
+            'is_active' => true,
+        ]);
+
+        $this->doctor = User::query()->where('username', 'doctor')->firstOrFail();
+        $this->nurse = User::query()->where('username', 'nurse')->firstOrFail();
+    }
+
+    public function test_assignments_shift_gate_edits_deletes_and_journal_balance(): void
+    {
+        $admin = $this->actingAsRole('hospital_admin');
+
+        $this->postJson('/api/v1/reception/shifts/open', ['opening_balance' => 1000])
+            ->assertCreated();
+
+        $staff = $this->getJson('/api/v1/reception/staff')->assertOk()->json('data');
+        $staffIds = collect($staff)->pluck('id');
+        $this->assertTrue($staffIds->contains($this->doctor->id), 'doctor missing from staff endpoint');
+        $this->assertTrue($staffIds->contains($this->nurse->id), 'nurse missing from staff endpoint');
+
+        $this->postJson('/api/v1/reception/departments/'.$this->department->id.'/open')
+            ->assertCreated();
+
+        Sanctum::actingAs($admin, ['*']);
+
+        $cash = PaymentMethod::query()->where('code', 'cash')->firstOrFail();
+        $service = Service::query()->where('code', 'CONSULT')->firstOrFail();
+        $lab = LabTest::query()->where('code', 'CBC')->firstOrFail();
+        $study = RadiologyStudy::query()->where('code', 'MRI-BRAIN')->firstOrFail();
+
+        $register = $this->postJson('/api/v1/reception/visits', [
+            'name' => 'Tmp Patient',
+            'phone' => '0500000000',
+            'gender' => 'male',
+            'age' => 33,
+            'address' => 'Tmp address',
+            'department_id' => $this->department->id,
+            'service_id' => $service->id,
+            'doctor_id' => $this->doctor->id,
+            'nurse_id' => $this->nurse->id,
+            'insurance_provider_id' => $this->provider->id,
+            'payment_method_id' => $cash->id,
+        ])->assertCreated();
+
+        $firstVisitId = (int) $register->json('data.id');
+        $firstItem = $register->json('data.items.0');
+        $this->assertEquals($this->doctor->id, $firstItem['doctor_id']);
+        $this->assertEquals($this->nurse->id, $firstItem['nurse_id']);
+        $this->assertNotNull($firstItem['encounter_id']);
+
+        $encounter = Encounter::query()->findOrFail($firstItem['encounter_id']);
+        $this->assertEquals($this->doctor->id, $encounter->doctor_id);
+        $this->assertEquals($this->nurse->id, $encounter->nurse_id);
+
+        $extra = $this->postJson('/api/v1/reception/visits/'.$firstVisitId.'/items', [
+            'service_ids' => [$service->id],
+            'lab_test_ids' => [$lab->id],
+            'radiology_study_ids' => [$study->id],
+            'assignments' => [[
+                'type' => 'service',
+                'id' => $service->id,
+                'doctor_id' => $this->doctor->id,
+                'nurse_id' => $this->nurse->id,
+            ]],
+            'discounts' => [[
+                'type' => 'service',
+                'id' => $service->id,
+                'discount_type' => 'percent',
+                'discount_value' => 10,
+            ]],
+            'payment_method_id' => $cash->id,
+            'insurance_provider_id' => $this->provider->id,
+        ])->assertCreated();
+
+        $secondVisitId = (int) $extra->json('data.id');
+        $this->assertNotEquals($firstVisitId, $secondVisitId);
+        $this->assertCount(3, $extra->json('data.items'));
+        $this->assertEqualsWithDelta(30, (float) $extra->json('data.discount_amount'), 0.01);
+        $this->assertEqualsWithDelta(1210, (float) $extra->json('data.patient_amount'), 0.01);
+        $this->assertEqualsWithDelta(1210, (float) $extra->json('data.insurance_company_amount'), 0.01);
+        $this->assertNotNull($extra->json('data.insurance_claim_number'));
+
+        $this->assertJournalBalanced($secondVisitId);
+
+        $serviceAssignment = collect($extra->json('data.items'))
+            ->firstWhere('type', 'service');
+        $this->assertEquals($this->doctor->id, $serviceAssignment['doctor_id']);
+        $this->assertEquals($this->nurse->id, $serviceAssignment['nurse_id']);
+
+        $this->postJson('/api/v1/reception/departments/'.$this->department->id.'/close')
+            ->assertOk();
+        Sanctum::actingAs($admin, ['*']);
+        $this->postJson('/api/v1/reception/shifts/'.ReceptionVisit::query()->findOrFail($firstVisitId)->reception_shift_id.'/close')
+            ->assertOk();
+
+        $itemId = (int) $serviceAssignment['id'];
+
+        $this->patchJson('/api/v1/reception/items/'.$itemId, [
+            'doctor_id' => $this->doctor->id,
+        ])->assertStatus(422);
+
+        Setting::put('reception_allow_edit_previous_shifts', true, 'general', true);
+
+        $this->patchJson('/api/v1/reception/items/'.$itemId, [
+            'nurse_id' => $this->nurse->id,
+            'discount_type' => 'amount',
+            'discount_value' => 20,
+        ])->assertOk();
+
+        $updated = $this->getJson('/api/v1/reception/visits/'.$secondVisitId)->assertOk()->json('data');
+        $this->assertTrue($updated['is_editable']);
+        $this->assertEqualsWithDelta(20, (float) collect($updated['items'])->firstWhere('id', $itemId)['discount_amount'], 0.01);
+        $this->assertJournalBalanced($secondVisitId);
+
+        $this->deleteJson('/api/v1/reception/items/'.$itemId)->assertOk();
+        $afterDelete = $this->getJson('/api/v1/reception/visits/'.$secondVisitId)->assertOk()->json('data');
+        $this->assertCount(2, $afterDelete['items']);
+        $this->assertJournalBalanced($secondVisitId);
+
+        $entriesBeforePaymentDelete = JournalEntry::query()
+            ->where('reference_type', 'RECEPTION_VISIT')
+            ->where('reference_id', $secondVisitId)
+            ->count();
+        $this->deleteJson('/api/v1/reception/visits/'.$secondVisitId.'/payment')->assertOk();
+        $afterPaymentDelete = $this->getJson('/api/v1/reception/visits/'.$secondVisitId)->assertOk()->json('data');
+        $this->assertNull($afterPaymentDelete['payment_number']);
+        $this->assertNotNull($afterPaymentDelete['invoice_number']);
+        $this->assertEquals(
+            $entriesBeforePaymentDelete,
+            JournalEntry::query()
+                ->where('reference_type', 'RECEPTION_VISIT')
+                ->where('reference_id', $secondVisitId)
+                ->count()
+        );
+    }
+
+    public function test_open_departments_are_listed_on_the_shift_date(): void
+    {
+        $this->actingAsRole('hospital_admin');
+
+        $this->postJson('/api/v1/reception/shifts/open')->assertCreated();
+
+        $shift = ReceptionShift::query()->where('status', 'open')->firstOrFail();
+        $shift->update(['shift_date' => today()->subDay()->toDateString()]);
+
+        $this->postJson('/api/v1/reception/departments/'.$this->department->id.'/open')
+            ->assertCreated();
+
+        $response = $this->getJson('/api/v1/reception/departments?date='.$shift->fresh()->shift_date->toDateString())
+            ->assertOk();
+
+        $departments = collect($response->json('data'))->keyBy('id');
+        $this->assertTrue((bool) $departments->get($this->department->id)['is_open']);
+    }
+
+    private function assertJournalBalanced(int $visitId): void
+    {
+        $entry = JournalEntry::query()
+            ->where('reference_type', 'RECEPTION_VISIT')
+            ->where('reference_id', $visitId)
+            ->firstOrFail();
+
+        $debit = (float) $entry->lines()->sum('debit');
+        $credit = (float) $entry->lines()->sum('credit');
+
+        $this->assertEqualsWithDelta($debit, $credit, 0.01, 'Reception journal entry is not balanced');
+        $this->assertGreaterThan(0, $debit, 'Reception journal entry has no postings');
+    }
+}

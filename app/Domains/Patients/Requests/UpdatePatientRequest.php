@@ -25,7 +25,8 @@ class UpdatePatientRequest extends FormRequest
             'national_id' => ['sometimes', 'nullable', 'string', 'max:50', Rule::unique('patients', 'national_id')->ignore($patientId)],
             'passport_number' => ['sometimes', 'nullable', 'string', 'max:50'],
             'gender' => ['sometimes', Rule::in(['male', 'female', 'other'])],
-            'date_of_birth' => ['sometimes', 'date', 'before_or_equal:today'],
+            'age' => ['sometimes', 'nullable', 'integer', 'min:0', 'max:120'],
+            'date_of_birth' => ['sometimes', 'nullable', 'date', 'before_or_equal:today'],
             'phone' => ['sometimes', 'nullable', 'string', 'max:30'],
             'alt_phone' => ['sometimes', 'nullable', 'string', 'max:30'],
             'email' => ['sometimes', 'nullable', 'email', 'max:150'],
@@ -38,6 +39,7 @@ class UpdatePatientRequest extends FormRequest
             'emergency_contact_phone' => ['sometimes', 'nullable', 'string', 'max:30'],
             'emergency_contact_relation' => ['sometimes', 'nullable', 'string', 'max:30'],
             'notes' => ['sometimes', 'nullable', 'string', 'max:2000'],
+            'insurance_provider_id' => ['sometimes', 'nullable', 'integer', 'exists:insurance_providers,id'],
             'status' => ['sometimes', Rule::in(['active', 'inactive', 'deceased'])],
         ];
     }

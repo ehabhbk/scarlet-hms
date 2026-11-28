@@ -2,14 +2,36 @@
 
 namespace App\Http\Controllers\Api\V1;
 
+use App\Domains\Accounting\Models\Account;
 use App\Domains\Services\Models\Service;
 use App\Http\Controllers\Controller;
 use App\Support\Http\ApiResponse;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Illuminate\Validation\Rule;
 
 class ServiceController extends Controller
 {
+    /**
+     * @return array<int, int>
+     */
+    private function leafRevenueAccountIds(): array
+    {
+        $parentIds = Account::query()
+            ->whereNotNull('parent_id')
+            ->pluck('parent_id')
+            ->unique()
+            ->all();
+
+        return Account::query()
+            ->where('type', 'revenue')
+            ->where('is_active', true)
+            ->whereNotIn('id', $parentIds)
+            ->orderBy('code')
+            ->pluck('id')
+            ->all();
+    }
+
     public function index(Request $request): JsonResponse
     {
         $services = Service::query()
@@ -29,6 +51,10 @@ class ServiceController extends Controller
             'name_en' => ['nullable', 'string', 'max:255'],
             'category' => ['nullable', 'string', 'max:60'],
             'price' => ['nullable', 'numeric', 'min:0'],
+            'revenue_account_id' => [
+                'nullable',
+                Rule::in($this->leafRevenueAccountIds()),
+            ],
             'is_active' => ['nullable', 'boolean'],
         ]);
         $service = Service::create($data);
@@ -48,6 +74,10 @@ class ServiceController extends Controller
             'name_en' => ['nullable', 'string', 'max:255'],
             'category' => ['nullable', 'string', 'max:60'],
             'price' => ['nullable', 'numeric', 'min:0'],
+            'revenue_account_id' => [
+                'nullable',
+                Rule::in($this->leafRevenueAccountIds()),
+            ],
             'is_active' => ['nullable', 'boolean'],
         ]);
         $service->update($data);

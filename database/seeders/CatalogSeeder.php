@@ -2,6 +2,7 @@
 
 namespace Database\Seeders;
 
+use App\Domains\Accounting\Models\Account;
 use App\Domains\HumanResources\Models\Employee;
 use App\Domains\Identity\Models\Branch;
 use App\Domains\Identity\Models\Role;
@@ -242,8 +243,10 @@ class CatalogSeeder extends Seeder
             ['IV', 'محلول وريدي', 'IV Drip', 'nursing', 150],
         ];
 
+        $revenueAccountId = Account::query()->where('code', '4010')->value('id');
+
         foreach ($services as [$code, $nameAr, $nameEn, $category, $price]) {
-            Service::query()->firstOrCreate(
+            $service = Service::query()->firstOrCreate(
                 ['code' => $code],
                 [
                     'name_ar' => $nameAr,
@@ -253,6 +256,10 @@ class CatalogSeeder extends Seeder
                     'is_active' => true,
                 ],
             );
+
+            if ($revenueAccountId && ! $service->revenue_account_id) {
+                $service->update(['revenue_account_id' => $revenueAccountId]);
+            }
         }
     }
 

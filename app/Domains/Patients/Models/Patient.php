@@ -8,6 +8,7 @@ use App\Domains\Encounters\Models\Encounter;
 use App\Domains\Encounters\Models\VitalSign;
 use App\Domains\Identity\Models\Branch;
 use App\Domains\Identity\Models\User;
+use App\Domains\Insurance\Models\PatientInsurance;
 use App\Domains\Scheduling\Models\Appointment;
 use App\Domains\Scheduling\Models\QueueTicket;
 use App\Support\Audit\Auditable;
@@ -40,6 +41,7 @@ class Patient extends Model
         'national_id',
         'passport_number',
         'gender',
+        'age',
         'date_of_birth',
         'phone',
         'alt_phone',
@@ -123,6 +125,11 @@ class Patient extends Model
         return $this->hasMany(QueueTicket::class);
     }
 
+    public function insurances(): HasMany
+    {
+        return $this->hasMany(PatientInsurance::class);
+    }
+
     public function scopeSearch(Builder $query, ?string $term): Builder
     {
         $term = trim((string) $term);
@@ -162,11 +169,18 @@ class Patient extends Model
 
     public function getAgeAttribute(): ?int
     {
-        return $this->date_of_birth?->age;
+        $explicitAge = $this->attributes['age'] ?? null;
+
+        return $explicitAge !== null ? (int) $explicitAge : $this->date_of_birth?->age;
     }
 
     public function ageOn(?string $date = null): ?int
     {
+        $explicitAge = $this->attributes['age'] ?? null;
+        if ($explicitAge !== null) {
+            return (int) $explicitAge;
+        }
+
         if (! $this->date_of_birth) {
             return null;
         }

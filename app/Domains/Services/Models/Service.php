@@ -9,7 +9,7 @@ class Service extends Model
 {
     use SoftDeletes;
 
-    protected $fillable = ['code', 'name_ar', 'name_en', 'category', 'price', 'is_active'];
+    protected $fillable = ['code', 'name_ar', 'name_en', 'category', 'price', 'revenue_account_id', 'is_active'];
 
     protected function casts(): array
     {

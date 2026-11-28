@@ -9,6 +9,7 @@ class JournalLine extends Model
 {
     protected $fillable = [
         'journal_entry_id', 'account_id', 'debit', 'credit', 'description',
+        'reference_type', 'reference_id',
     ];
 
     protected function casts(): array

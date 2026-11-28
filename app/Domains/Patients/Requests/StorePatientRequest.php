@@ -34,7 +34,8 @@ class StorePatientRequest extends FormRequest
             'national_id' => ['nullable', 'string', 'max:50', Rule::unique('patients', 'national_id')],
             'passport_number' => ['nullable', 'string', 'max:50'],
             'gender' => ['required', Rule::in(['male', 'female', 'other'])],
-            'date_of_birth' => ['required', 'date', 'before_or_equal:today', 'after:1900-01-01'],
+            'age' => ['nullable', 'integer', 'min:0', 'max:120'],
+            'date_of_birth' => ['required_without:age', 'nullable', 'date', 'before_or_equal:today', 'after:1900-01-01'],
             'phone' => ['nullable', 'string', 'max:30'],
             'alt_phone' => ['nullable', 'string', 'max:30'],
             'email' => ['nullable', 'email', 'max:150'],
@@ -47,6 +48,7 @@ class StorePatientRequest extends FormRequest
             'emergency_contact_phone' => ['nullable', 'string', 'max:30'],
             'emergency_contact_relation' => ['nullable', 'string', 'max:30'],
             'notes' => ['nullable', 'string', 'max:2000'],
+            'insurance_provider_id' => ['nullable', 'integer', 'exists:insurance_providers,id'],
             'registration_branch_id' => ['nullable', 'integer', 'exists:branches,id'],
             'ignore_duplicates' => ['sometimes', 'boolean'],
         ];

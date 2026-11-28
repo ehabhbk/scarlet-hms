@@ -36,7 +36,9 @@ use App\Http\Controllers\Api\V1\RadiologyDeviceMessageController;
 use App\Http\Controllers\Api\V1\RadiologyOrderController;
 use App\Http\Controllers\Api\V1\MetaController;
 use App\Http\Controllers\Api\V1\PatientController;
+use App\Http\Controllers\Api\V1\PaymentMethodController;
 use App\Http\Controllers\Api\V1\QueueController;
+use App\Http\Controllers\Api\V1\ReceptionController;
 use App\Http\Controllers\Api\V1\RadiologyStudyController;
 use App\Http\Controllers\Api\V1\ServiceController;
 use App\Http\Controllers\Api\V1\ReportController;
@@ -190,6 +192,71 @@ Route::prefix('v1')->group(function () {
 
         /*
         |--------------------------------------------------------------------------
+        | Reception
+        |--------------------------------------------------------------------------
+        */
+        Route::get('reception/shifts/current', [ReceptionController::class, 'currentShift'])
+            ->middleware('permission:reception.view')
+            ->name('api.reception.shifts.current');
+        Route::get('reception/shifts', [ReceptionController::class, 'shifts'])
+            ->middleware('permission:reception.view')
+            ->name('api.reception.shifts.index');
+        Route::post('reception/shifts/open', [ReceptionController::class, 'openShift'])
+            ->middleware('permission:reception.shift.manage')
+            ->name('api.reception.shifts.open');
+        Route::get('reception/shifts/{shift}', [ReceptionController::class, 'shiftShow'])
+            ->middleware('permission:reception.view')
+            ->name('api.reception.shifts.show');
+        Route::post('reception/shifts/{shift}/close', [ReceptionController::class, 'closeShift'])
+            ->middleware('permission:reception.shift.manage')
+            ->name('api.reception.shifts.close');
+
+        Route::get('reception/departments', [ReceptionController::class, 'departments'])
+            ->middleware('permission:reception.view')
+            ->name('api.reception.departments.index');
+        Route::post('reception/departments/{department}/open', [ReceptionController::class, 'openDepartment'])
+            ->middleware('permission:reception.manage|payments.collect')
+            ->name('api.reception.departments.open');
+        Route::post('reception/departments/{department}/close', [ReceptionController::class, 'closeDepartment'])
+            ->middleware('permission:reception.manage|payments.collect')
+            ->name('api.reception.departments.close');
+
+        Route::get('reception/staff', [ReceptionController::class, 'staff'])
+            ->middleware('permission:reception.view|reception.manage|payments.collect')
+            ->name('api.reception.staff.index');
+
+        Route::post('reception/catalog/{type}', [ReceptionController::class, 'storeCatalogItem'])
+            ->middleware('permission:reception.manage|payments.collect')
+            ->whereIn('type', ['services', 'lab-tests', 'radiology-studies'])
+            ->name('api.reception.catalog.store');
+
+        Route::get('reception/visits', [ReceptionController::class, 'index'])
+            ->middleware('permission:reception.view')
+            ->name('api.reception.visits.index');
+        Route::post('reception/visits', [ReceptionController::class, 'store'])
+            ->middleware('permission:reception.manage|payments.collect')
+            ->name('api.reception.visits.store');
+        Route::get('reception/visits/{receptionVisit}', [ReceptionController::class, 'show'])
+            ->middleware('permission:reception.view')
+            ->name('api.reception.visits.show');
+        Route::post('reception/visits/{receptionVisit}/items', [ReceptionController::class, 'addItems'])
+            ->middleware('permission:reception.manage|payments.collect')
+            ->name('api.reception.visits.items');
+
+        Route::delete('reception/visits/{receptionVisit}/payment', [ReceptionController::class, 'deletePayment'])
+            ->middleware('permission:reception.manage|payments.collect')
+            ->name('api.reception.visits.payment.delete');
+
+        Route::match(['put', 'patch'], 'reception/items/{item}', [ReceptionController::class, 'updateItem'])
+            ->middleware('permission:reception.manage|payments.collect')
+            ->name('api.reception.items.update');
+
+        Route::delete('reception/items/{item}', [ReceptionController::class, 'deleteItem'])
+            ->middleware('permission:reception.manage|payments.collect')
+            ->name('api.reception.items.delete');
+
+        /*
+        |--------------------------------------------------------------------------
         | Encounters / EMR
         |--------------------------------------------------------------------------
         */
@@ -291,7 +358,7 @@ Route::prefix('v1')->group(function () {
         |--------------------------------------------------------------------------
         */
         Route::get('insurance-providers', [InsuranceProviderController::class, 'index'])
-            ->middleware('permission:insurance.view')
+            ->middleware('permission:insurance.view|reception.view|payments.collect|patients.create|patients.update')
             ->name('api.insurance-providers.index');
         Route::post('insurance-providers', [InsuranceProviderController::class, 'store'])
             ->middleware('permission:insurance.manage')
@@ -344,7 +411,7 @@ Route::prefix('v1')->group(function () {
         |--------------------------------------------------------------------------
         */
         Route::get('lab-tests', [LabTestController::class, 'index'])
-            ->middleware('permission:laboratory.view')
+            ->middleware('permission:laboratory.view|reception.view|payments.collect')
             ->name('api.lab-tests.index');
         Route::post('lab-tests', [LabTestController::class, 'store'])
             ->middleware('permission:laboratory.manage|settings.manage')
@@ -519,6 +586,22 @@ Route::prefix('v1')->group(function () {
         Route::delete('expenses/{expense}', [ExpenseController::class, 'destroy'])
             ->middleware('permission:accounting.manage')
             ->name('api.expenses.destroy');
+
+        Route::get('payment-methods', [PaymentMethodController::class, 'index'])
+            ->middleware('permission:settings.manage|accounting.view|reception.view|payments.collect')
+            ->name('api.payment-methods.index');
+        Route::post('payment-methods', [PaymentMethodController::class, 'store'])
+            ->middleware('permission:settings.manage|accounting.manage')
+            ->name('api.payment-methods.store');
+        Route::get('payment-methods/{paymentMethod}', [PaymentMethodController::class, 'show'])
+            ->middleware('permission:settings.manage|accounting.view')
+            ->name('api.payment-methods.show');
+        Route::match(['put', 'patch'], 'payment-methods/{paymentMethod}', [PaymentMethodController::class, 'update'])
+            ->middleware('permission:settings.manage|accounting.manage')
+            ->name('api.payment-methods.update');
+        Route::delete('payment-methods/{paymentMethod}', [PaymentMethodController::class, 'destroy'])
+            ->middleware('permission:settings.manage|accounting.manage')
+            ->name('api.payment-methods.destroy');
 
         /*
         |--------------------------------------------------------------------------
@@ -716,7 +799,7 @@ Route::prefix('v1')->group(function () {
         |--------------------------------------------------------------------------
         */
         Route::get('services', [ServiceController::class, 'index'])
-            ->middleware('permission:settings.manage')
+            ->middleware('permission:settings.manage|reception.view|payments.collect')
             ->name('api.services.index');
         Route::post('services', [ServiceController::class, 'store'])
             ->middleware('permission:settings.manage')
@@ -732,7 +815,7 @@ Route::prefix('v1')->group(function () {
             ->name('api.services.destroy');
 
         Route::get('radiology-studies', [RadiologyStudyController::class, 'index'])
-            ->middleware('permission:radiology.view|settings.manage')
+            ->middleware('permission:radiology.view|settings.manage|reception.view|payments.collect')
             ->name('api.radiology-studies.index');
         Route::post('radiology-studies', [RadiologyStudyController::class, 'store'])
             ->middleware('permission:radiology.manage|settings.manage')

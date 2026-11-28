@@ -24,6 +24,14 @@ class Permissions
 
     public const QUEUES_MANAGE = 'queues.manage';
 
+    public const RECEPTION_VIEW = 'reception.view';
+
+    public const RECEPTION_MANAGE = 'reception.manage';
+
+    public const RECEPTION_SHIFT_MANAGE = 'reception.shift.manage';
+
+    public const RECEPTION_DISCOUNT = 'reception.discount';
+
     public const ENCOUNTERS_VIEW = 'encounters.view';
 
     public const ENCOUNTERS_CREATE = 'encounters.create';
@@ -113,6 +121,10 @@ class Permissions
                     self::APPOINTMENTS_CREATE,
                     self::APPOINTMENTS_MANAGE,
                     self::QUEUES_MANAGE,
+                    self::RECEPTION_VIEW,
+                    self::RECEPTION_MANAGE,
+                    self::RECEPTION_SHIFT_MANAGE,
+                    self::RECEPTION_DISCOUNT,
                     self::BILLING_VIEW,
                     self::REPORTS_VIEW,
                     self::REPORTS_EXPORT,
@@ -183,8 +195,12 @@ class Permissions
                     self::APPOINTMENTS_MANAGE,
                     self::QUEUES_VIEW,
                     self::QUEUES_MANAGE,
+                    self::RECEPTION_VIEW,
+                    self::RECEPTION_MANAGE,
+                    self::RECEPTION_DISCOUNT,
                     self::BILLING_VIEW,
                     self::PAYMENTS_COLLECT,
+                    self::INSURANCE_VIEW,
                 ],
             ],
             'cashier' => [
@@ -195,8 +211,12 @@ class Permissions
                     self::PATIENTS_VIEW,
                     self::APPOINTMENTS_VIEW,
                     self::QUEUES_VIEW,
+                    self::RECEPTION_VIEW,
+                    self::RECEPTION_MANAGE,
+                    self::RECEPTION_DISCOUNT,
                     self::BILLING_VIEW,
                     self::PAYMENTS_COLLECT,
+                    self::INSURANCE_VIEW,
                 ],
             ],
             'laboratory_technician' => [
@@ -332,6 +352,10 @@ class Permissions
             self::APPOINTMENTS_MANAGE,
             self::QUEUES_VIEW,
             self::QUEUES_MANAGE,
+            self::RECEPTION_VIEW,
+            self::RECEPTION_MANAGE,
+            self::RECEPTION_SHIFT_MANAGE,
+            self::RECEPTION_DISCOUNT,
             self::ENCOUNTERS_VIEW,
             self::ENCOUNTERS_CREATE,
             self::ENCOUNTERS_UPDATE,
@@ -380,6 +404,10 @@ class Permissions
             self::APPOINTMENTS_MANAGE => ['ar' => 'إدارة المواعيد', 'en' => 'Manage appointments'],
             self::QUEUES_VIEW => ['ar' => 'عرض الطوابير', 'en' => 'View queues'],
             self::QUEUES_MANAGE => ['ar' => 'إدارة الطوابير', 'en' => 'Manage queues'],
+            self::RECEPTION_VIEW => ['ar' => 'عرض الاستقبال', 'en' => 'View reception'],
+            self::RECEPTION_MANAGE => ['ar' => 'تسجيل الاستقبال وتحصيل الرسوم', 'en' => 'Register reception and collect fees'],
+            self::RECEPTION_SHIFT_MANAGE => ['ar' => 'فتح وإغلاق الوردية', 'en' => 'Open and close reception shift'],
+            self::RECEPTION_DISCOUNT => ['ar' => 'تطبيق خصم على الخدمات والفحوصات', 'en' => 'Apply discount to services and tests'],
             self::ENCOUNTERS_VIEW => ['ar' => 'عرض الزيارات', 'en' => 'View encounters'],
             self::ENCOUNTERS_CREATE => ['ar' => 'بدء زيارة', 'en' => 'Start encounter'],
             self::ENCOUNTERS_UPDATE => ['ar' => 'تعديل الزيارة', 'en' => 'Update encounter'],

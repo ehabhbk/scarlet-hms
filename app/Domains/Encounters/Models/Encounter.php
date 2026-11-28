@@ -46,6 +46,7 @@ class Encounter extends Model
         'branch_id',
         'department_id',
         'doctor_id',
+        'nurse_id',
         'appointment_id',
         'type',
         'status',
@@ -89,6 +90,11 @@ class Encounter extends Model
     public function doctor(): BelongsTo
     {
         return $this->belongsTo(User::class, 'doctor_id');
+    }
+
+    public function nurse(): BelongsTo
+    {
+        return $this->belongsTo(User::class, 'nurse_id');
     }
 
     public function appointment(): BelongsTo

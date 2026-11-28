@@ -19,6 +19,7 @@ class ChartOfAccountsSeeder extends Seeder
             ['code' => '1011', 'name_ar' => 'النقد والصندوق', 'name_en' => 'Cash on hand', 'type' => 'asset', 'parent' => '1010', 'opening_balance' => 500000],
             ['code' => '1012', 'name_ar' => 'البنك', 'name_en' => 'Bank accounts', 'type' => 'asset', 'parent' => '1010', 'opening_balance' => 1200000],
             ['code' => '1013', 'name_ar' => 'المدينون والعملاء', 'name_en' => 'Accounts receivable', 'type' => 'asset', 'parent' => '1010'],
+            ['code' => '1014', 'name_ar' => 'ذمم شركات التأمين', 'name_en' => 'Insurance receivables', 'type' => 'asset', 'parent' => '1010'],
             ['code' => '1020', 'name_ar' => 'الأصول الثابتة', 'name_en' => 'Fixed assets', 'type' => 'asset', 'parent' => '1000'],
             ['code' => '1021', 'name_ar' => 'المعدات الطبية', 'name_en' => 'Medical equipment', 'type' => 'asset', 'parent' => '1020', 'opening_balance' => 800000],
             ['code' => '1022', 'name_ar' => 'الأثاث والتجهيزات', 'name_en' => 'Furniture and fixtures', 'type' => 'asset', 'parent' => '1020'],

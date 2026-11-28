@@ -12,6 +12,7 @@ use App\Domains\Patients\Requests\StorePatientAllergyRequest;
 use App\Domains\Patients\Requests\StorePatientConditionRequest;
 use App\Domains\Patients\Requests\StorePatientRequest;
 use App\Domains\Patients\Requests\UpdatePatientRequest;
+use App\Domains\Insurance\Models\PatientInsurance;
 use App\Domains\Patients\Services\PatientService;
 use App\Domains\Scheduling\Models\Appointment;
 use App\Exceptions\DuplicatePatientException;
@@ -77,9 +78,11 @@ class PatientController extends Controller
 
     public function store(StorePatientRequest $request): JsonResponse
     {
+        $insuranceProviderId = $request->integer('insurance_provider_id') ?: null;
+
         try {
             $patient = $this->patientService->register(
-                $request->safe()->except(['ignore_duplicates', 'registration_branch_id']),
+                $request->safe()->except(['ignore_duplicates', 'registration_branch_id', 'insurance_provider_id']),
                 $request->user(),
                 $request->integer('registration_branch_id') ?: null,
                 $request->boolean('ignore_duplicates')
@@ -93,6 +96,10 @@ class PatientController extends Controller
             );
         }
 
+        if ($insuranceProviderId) {
+            $this->syncPatientInsurance($patient, $insuranceProviderId);
+        }
+
         return ApiResponse::created(new PatientResource($patient), __('patients.registered'));
     }
 
@@ -104,6 +111,7 @@ class PatientController extends Controller
             'registrationBranch',
             'allergies.recordedBy:id,name',
             'conditions.recordedBy:id,name',
+            'insurances.provider',
         ])->loadCount(['appointments', 'encounters']);
 
         $recentEncounters = $patient->encounters()
@@ -122,6 +130,7 @@ class PatientController extends Controller
 
         return ApiResponse::success([
             'patient' => new PatientResource($patient),
+            'insurances' => $patient->insurances,
             'recent_encounters' => EncounterResource::collection($recentEncounters),
             'upcoming_appointments' => AppointmentResource::collection($upcomingAppointments),
         ]);
@@ -129,13 +138,54 @@ class PatientController extends Controller
 
     public function update(UpdatePatientRequest $request, Patient $patient): JsonResponse
     {
+        $data = $request->validated();
+        $hasInsuranceField = array_key_exists('insurance_provider_id', $data);
+        $insuranceProviderId = $data['insurance_provider_id'] ?? null;
+        unset($data['insurance_provider_id']);
+
         $patient = $this->patientService->update(
             $patient,
-            $request->validated(),
+            $data,
             $request->user()
         );
 
+        if ($hasInsuranceField) {
+            if ($insuranceProviderId) {
+                $this->syncPatientInsurance($patient, (int) $insuranceProviderId);
+            } else {
+                $patient->insurances()->where('status', 'active')->delete();
+            }
+        }
+
         return ApiResponse::success(new PatientResource($patient), __('patients.updated'));
+    }
+
+    private function syncPatientInsurance(Patient $patient, int $providerId): void
+    {
+        $active = $patient->insurances()
+            ->where('status', 'active')
+            ->where('insurance_provider_id', $providerId)
+            ->first();
+
+        if ($active) {
+            return;
+        }
+
+        $patient->insurances()
+            ->where('status', 'active')
+            ->where('insurance_provider_id', '!=', $providerId)
+            ->update(['status' => 'inactive']);
+
+        $patient->insurances()->updateOrCreate(
+            [
+                'insurance_provider_id' => $providerId,
+                'status' => 'active',
+            ],
+            [
+                'policy_number' => 'POL-'.$patient->id,
+                'valid_from' => today()->toDateString(),
+            ]
+        );
     }
 
     public function destroy(Request $request, Patient $patient): JsonResponse

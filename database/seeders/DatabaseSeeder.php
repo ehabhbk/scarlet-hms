@@ -14,6 +14,7 @@ class DatabaseSeeder extends Seeder
             UserSeeder::class,
             SettingSeeder::class,
             ChartOfAccountsSeeder::class,
+            PaymentMethodSeeder::class,
         ]);
 
         if (config('scarlet.seed_demo_data')) {
@@ -22,5 +23,9 @@ class DatabaseSeeder extends Seeder
         }
 
         $this->call(CatalogSeeder::class);
+
+        if (config('scarlet.seed_demo_data')) {
+            $this->call(DemoReceptionSeeder::class);
+        }
     }
 }
