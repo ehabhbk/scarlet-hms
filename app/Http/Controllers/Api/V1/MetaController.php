@@ -102,6 +102,7 @@ class MetaController extends Controller
                 'legal_name' => config('scarlet.legal_name'),
                 'tagline_ar' => config('scarlet.tagline_ar'),
                 'tagline_en' => config('scarlet.tagline_en'),
+                'logo_url' => Setting::get('hospital_logo_url'),
                 'palette' => config('scarlet.brand'),
             ],
             'branches' => BranchResource::collection($branches),

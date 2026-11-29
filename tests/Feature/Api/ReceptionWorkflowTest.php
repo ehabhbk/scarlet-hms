@@ -638,6 +638,65 @@ class ReceptionWorkflowTest extends ApiTestCase
         );
     }
 
+    public function test_lab_worklist_exposes_patient_visit_number(): void
+    {
+        $this->actingAsRole('hospital_admin');
+
+        $this->postJson('/api/v1/reception/shifts/open', ['opening_balance' => 0])
+            ->assertCreated();
+        $this->postJson('/api/v1/reception/departments/'.$this->department->id.'/open')
+            ->assertCreated();
+
+        $first = $this->postJson('/api/v1/reception/visits', [
+            'name' => 'Visit Number Patient',
+            'phone' => '0533333333',
+            'gender' => 'male',
+            'age' => 40,
+            'address' => 'Visit address',
+            'department_id' => $this->department->id,
+        ])->assertCreated();
+
+        $second = $this->postJson('/api/v1/reception/visits', [
+            'name' => 'Visit Number Patient',
+            'phone' => '0533333333',
+            'gender' => 'male',
+            'age' => 40,
+            'address' => 'Visit address',
+            'department_id' => $this->department->id,
+        ])->assertCreated();
+
+        $cbc = LabTest::query()->where('code', 'CBC')->firstOrFail();
+        $bffm = LabTest::query()->where('code', 'BFFM')->firstOrFail();
+
+        $firstItems = $this->postJson('/api/v1/reception/visits/'.$first->json('data.id').'/items', [
+            'lab_test_ids' => [$cbc->id, $bffm->id],
+            'assign_only' => true,
+        ])->assertCreated();
+
+        $secondItems = $this->postJson('/api/v1/reception/visits/'.$second->json('data.id').'/items', [
+            'lab_test_ids' => [$cbc->id],
+            'assign_only' => true,
+        ])->assertCreated();
+
+        $this->actingAsRole('sample_collector');
+        foreach ([...$firstItems->json('data.items'), ...$secondItems->json('data.items')] as $item) {
+            $this->postJson('/api/v1/lab-orders/'.$item['reference_id'].'/collect')->assertOk();
+        }
+
+        $this->actingAsRole('laboratory_technician');
+
+        $rows = collect($this->getJson('/api/v1/lab-worklist')->assertOk()->json('data'))
+            ->keyBy('id');
+
+        foreach ($firstItems->json('data.items') as $item) {
+            $this->assertSame(1, (int) $rows->get($item['reference_id'])['visit_number']);
+        }
+
+        foreach ($secondItems->json('data.items') as $item) {
+            $this->assertSame(2, (int) $rows->get($item['reference_id'])['visit_number']);
+        }
+    }
+
     private function assertJournalBalanced(int $visitId): void
     {
         $entry = JournalEntry::query()

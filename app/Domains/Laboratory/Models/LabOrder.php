@@ -54,4 +54,20 @@ class LabOrder extends Model
     {
         return $this->hasMany(LabOrderItem::class);
     }
+
+    /**
+     * Patient-level hospital visit number: every distinct visit that included
+     * laboratory tests gets the next number, starting from 1.
+     */
+    public function visitNumber(): int
+    {
+        return static::query()
+            ->where('patient_id', $this->patient_id)
+            ->where('id', '<=', $this->id)
+            ->orderBy('id')
+            ->get(['registration_number', 'order_number'])
+            ->map(fn (self $order) => (string) ($order->registration_number ?? $order->order_number))
+            ->unique()
+            ->count();
+    }
 }

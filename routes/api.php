@@ -44,6 +44,7 @@ use App\Http\Controllers\Api\V1\ServiceController;
 use App\Http\Controllers\Api\V1\ReportController;
 use App\Http\Controllers\Api\V1\RoleController;
 use App\Http\Controllers\Api\V1\SettingController;
+use App\Http\Controllers\Api\V1\SettingAssetController;
 use App\Http\Controllers\Api\V1\UserController;
 use Illuminate\Support\Facades\Route;
 
@@ -965,6 +966,9 @@ Route::prefix('v1')->group(function () {
         Route::put('settings', [SettingController::class, 'update'])
             ->middleware('permission:settings.manage')
             ->name('api.settings.update');
+        Route::post('settings/assets', [SettingAssetController::class, 'upload'])
+            ->middleware('permission:settings.manage')
+            ->name('api.settings.assets.upload');
 
         Route::get('reports/export', [ReportController::class, 'export'])
             ->middleware('permission:reports.export')
