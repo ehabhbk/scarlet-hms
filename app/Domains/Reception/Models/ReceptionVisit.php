@@ -46,6 +46,7 @@ class ReceptionVisit extends Model
         'insurance_company_amount',
         'discount_amount',
         'payment_method_id',
+        'payment_splits',
         'payment_method_code',
         'payment_method_name_ar',
         'payment_method_name_en',
@@ -69,6 +70,7 @@ class ReceptionVisit extends Model
             'discount_amount' => 'decimal:2',
             'queue_number' => 'integer',
             'queue_date' => 'date',
+            'payment_splits' => 'array',
         ];
     }
 

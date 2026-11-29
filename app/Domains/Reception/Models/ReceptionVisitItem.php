@@ -19,7 +19,7 @@ class ReceptionVisitItem extends Model
         'name_en', 'price', 'discount_type', 'discount_value', 'discount_amount',
         'net_price', 'patient_amount', 'insurance_amount', 'discounted_by',
         'quantity', 'reference_number', 'revenue_account_id',
-        'doctor_id', 'nurse_id', 'encounter_id',
+        'doctor_id', 'nurse_id', 'nurse_ids', 'encounter_id',
     ];
 
     protected function casts(): array
@@ -32,6 +32,7 @@ class ReceptionVisitItem extends Model
             'patient_amount' => 'decimal:2',
             'insurance_amount' => 'decimal:2',
             'quantity' => 'integer',
+            'nurse_ids' => 'array',
         ];
     }
 

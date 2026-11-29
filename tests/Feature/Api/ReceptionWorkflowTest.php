@@ -177,6 +177,75 @@ class ReceptionWorkflowTest extends ApiTestCase
                 ->where('reference_id', $secondVisitId)
                 ->count()
         );
+
+        $remainingItemId = (int) collect($afterPaymentDelete['items'])->firstWhere('type', 'lab')['id'];
+        $this->patchJson('/api/v1/reception/items/'.$remainingItemId, [
+            'discount_type' => 'amount',
+            'discount_value' => 15,
+        ])->assertOk();
+        $this->assertJournalBalanced($secondVisitId);
+    }
+
+    public function test_payment_splits_and_multiple_nurses_are_recorded(): void
+    {
+        $admin = $this->actingAsRole('hospital_admin');
+
+        $this->postJson('/api/v1/reception/shifts/open')->assertCreated();
+        $this->postJson('/api/v1/reception/departments/'.$this->department->id.'/open')->assertCreated();
+        Sanctum::actingAs($admin, ['*']);
+
+        $cash = PaymentMethod::query()->where('code', 'cash')->firstOrFail();
+        $bank = PaymentMethod::query()->where('code', 'bank')->firstOrFail();
+        $service = Service::query()->where('code', 'CONSULT')->firstOrFail();
+
+        $register = $this->postJson('/api/v1/reception/visits', [
+            'name' => 'Split Payer',
+            'phone' => '0500000001',
+            'gender' => 'female',
+            'age' => 28,
+            'address' => 'Split address',
+            'department_id' => $this->department->id,
+        ])->assertCreated();
+        $visitId = (int) $register->json('data.id');
+
+        $net = round((float) $service->price, 2);
+        $cashAmount = round($net / 2, 2);
+        $bankAmount = round($net - $cashAmount, 2);
+
+        $extra = $this->postJson('/api/v1/reception/visits/'.$visitId.'/items', [
+            'service_ids' => [$service->id],
+            'assignments' => [[
+                'type' => 'service',
+                'id' => $service->id,
+                'doctor_id' => $this->doctor->id,
+                'nurse_ids' => [$this->nurse->id, $this->doctor->id],
+            ]],
+            'payments' => [
+                ['payment_method_id' => $cash->id, 'amount' => $cashAmount],
+                ['payment_method_id' => $bank->id, 'amount' => $bankAmount],
+            ],
+        ])->assertCreated();
+
+        $payments = $extra->json('data.payments');
+        $this->assertCount(2, $payments);
+        $this->assertEqualsWithDelta($cashAmount, (float) $payments[0]['amount'], 0.01);
+        $this->assertEqualsWithDelta($bankAmount, (float) $payments[1]['amount'], 0.01);
+
+        $item = collect($extra->json('data.items'))->firstWhere('type', 'service');
+        $this->assertCount(2, $item['nurse_ids']);
+        $this->assertCount(2, $item['nurse_names']);
+        $this->assertJournalBalanced((int) $extra->json('data.id'));
+
+        $secondVisitId = (int) $extra->json('data.id');
+        $this->patchJson('/api/v1/reception/items/'.$item['id'], [
+            'discount_type' => 'percent',
+            'discount_value' => 10,
+        ])->assertOk();
+
+        $updated = $this->getJson('/api/v1/reception/visits/'.$secondVisitId)->assertOk()->json('data');
+        $paid = collect($updated['payments'])->sum(fn (array $payment) => (float) $payment['amount']);
+        $this->assertEqualsWithDelta((float) $updated['patient_amount'], (float) $paid, 0.01);
+        $this->assertJournalBalanced($secondVisitId);
     }
 
     public function test_open_departments_are_listed_on_the_shift_date(): void
