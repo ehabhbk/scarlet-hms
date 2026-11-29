@@ -242,6 +242,9 @@ Route::prefix('v1')->group(function () {
         Route::post('reception/visits/{receptionVisit}/items', [ReceptionController::class, 'addItems'])
             ->middleware('permission:reception.manage|payments.collect')
             ->name('api.reception.visits.items');
+        Route::post('reception/visits/{receptionVisit}/payments', [ReceptionController::class, 'collectPayment'])
+            ->middleware('permission:reception.manage|payments.collect')
+            ->name('api.reception.visits.payments');
 
         Route::delete('reception/visits/{receptionVisit}/payment', [ReceptionController::class, 'deletePayment'])
             ->middleware('permission:reception.manage|payments.collect')

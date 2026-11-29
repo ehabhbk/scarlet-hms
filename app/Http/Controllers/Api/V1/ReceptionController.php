@@ -566,6 +566,7 @@ class ReceptionController extends Controller
             'payments' => ['nullable', 'array', 'min:1'],
             'payments.*.payment_method_id' => ['required_with:payments', 'integer', Rule::exists('payment_methods', 'id')->where('is_active', true)],
             'payments.*.amount' => ['required_with:payments', 'numeric', 'min:0'],
+            'assign_only' => ['nullable', 'boolean'],
             'insurance_provider_id' => ['nullable', 'integer', Rule::exists('insurance_providers', 'id')->where('is_active', true)],
             'discounts' => ['nullable', 'array'],
             'discounts.*.type' => ['required_with:discounts', Rule::in([ReceptionVisitItem::TYPE_SERVICE, ReceptionVisitItem::TYPE_LAB, ReceptionVisitItem::TYPE_RADIOLOGY])],
@@ -625,10 +626,11 @@ class ReceptionController extends Controller
             abort_unless($actor->hasPermission(Permissions::RECEPTION_DISCOUNT), 403, 'You do not have permission to apply discounts.');
         }
 
+        $assignOnly = (bool) ($data['assign_only'] ?? false);
         $legacyPaymentMethodId = ! empty($data['payment_method_id']) ? (int) $data['payment_method_id'] : null;
-        $paymentSplits = $this->buildPaymentSplits($data['payments'] ?? []);
+        $paymentSplits = $assignOnly ? [] : $this->buildPaymentSplits($data['payments'] ?? []);
         $paymentMethod = $paymentSplits[0]['method']
-            ?? ($legacyPaymentMethodId ? $this->resolvePaymentMethod($legacyPaymentMethodId) : null);
+            ?? (! $assignOnly && $legacyPaymentMethodId ? $this->resolvePaymentMethod($legacyPaymentMethodId) : null);
         $provider = $this->resolveInsuranceProvider(
             $data['insurance_provider_id'] ?? null,
             $receptionVisit->patient
@@ -732,12 +734,12 @@ class ReceptionController extends Controller
         $net = round($gross - $discountTotal, 2);
         [$patientAmount, $companyAmount] = $this->insuranceSplit($provider, $net);
 
-        if ($paymentSplits === [] && $legacyPaymentMethodId && $patientAmount > 0) {
+        if (! $assignOnly && $paymentSplits === [] && $legacyPaymentMethodId && $patientAmount > 0) {
             $paymentMethod = $this->resolvePaymentMethod($legacyPaymentMethodId);
             $paymentSplits = [['method' => $paymentMethod, 'amount' => $patientAmount]];
         }
 
-        if ($patientAmount > 0 && $paymentSplits === []) {
+        if (! $assignOnly && $patientAmount > 0 && $paymentSplits === []) {
             throw ValidationException::withMessages([
                 'payment_method_id' => ['A payment method is required for the patient share.'],
             ]);
@@ -755,7 +757,7 @@ class ReceptionController extends Controller
         $receiptNumber = $this->sequences->next('reception_receipt', 'RC', 6);
 
         $visit = DB::transaction(function () use (
-            $receptionVisit, $data, $actor, $shift, $session, $paymentMethod, $paymentSplits, $provider,
+            $receptionVisit, $data, $actor, $shift, $session, $assignOnly, $paymentMethod, $paymentSplits, $provider,
             $lines, $credits, $gross, $discountTotal, $net, $patientAmount, $companyAmount,
             $receiptNumber, $labTests, $studies
         ) {
@@ -802,13 +804,15 @@ class ReceptionController extends Controller
                 'patient_id' => $receptionVisit->patient_id,
                 'branch_id' => $receptionVisit->branch_id,
                 'department_id' => $receptionVisit->department_id,
-                'status' => $companyAmount > 0 ? Invoice::STATUS_PARTIAL : Invoice::STATUS_PAID,
+                'status' => $assignOnly && $patientAmount > 0
+                    ? Invoice::STATUS_ISSUED
+                    : ($companyAmount > 0 ? Invoice::STATUS_PARTIAL : Invoice::STATUS_PAID),
                 'subtotal' => $gross,
                 'discount' => $discountTotal,
                 'tax' => 0,
                 'total' => $net,
-                'paid' => $patientAmount,
-                'balance' => $companyAmount,
+                'paid' => $assignOnly ? 0 : $patientAmount,
+                'balance' => $assignOnly ? $net : $companyAmount,
                 'currency' => config('scarlet.currency', 'SDG'),
                 'issued_at' => now(),
                 'notes' => $data['notes'] ?? null,
@@ -868,7 +872,7 @@ class ReceptionController extends Controller
                 'insurance_company_amount' => $companyAmount,
                 'discount_amount' => $discountTotal,
                 'payment_method_id' => $paymentMethod?->id,
-                'payment_splits' => $this->serializePaymentSplits($paymentSplits),
+                'payment_splits' => $assignOnly ? null : $this->serializePaymentSplits($paymentSplits),
                 'payment_method_code' => $paymentMethod?->code,
                 'payment_method_name_ar' => $paymentMethod?->name_ar,
                 'payment_method_name_en' => $paymentMethod?->name_en,
@@ -943,6 +947,63 @@ class ReceptionController extends Controller
         });
 
         return ApiResponse::created($this->receiptPayload($visit), 'Services and tests charged.');
+    }
+
+    /**
+     * Collect payment for items that were assigned to the patient first.
+     */
+    public function collectPayment(Request $request, ReceptionVisit $receptionVisit): JsonResponse
+    {
+        $data = $request->validate([
+            'payments' => ['required', 'array', 'min:1'],
+            'payments.*.payment_method_id' => ['required', 'integer', Rule::exists('payment_methods', 'id')->where('is_active', true)],
+            'payments.*.amount' => ['required', 'numeric', 'min:0'],
+            'notes' => ['nullable', 'string', 'max:500'],
+        ]);
+
+        $this->assertVisitEditable($request, $receptionVisit);
+
+        $actor = $request->user();
+        $branchId = $this->branchId($request);
+        $shift = $this->currentOpenShift($branchId);
+        abort_if(! $shift, 422, 'Open a reception shift before collecting payment.');
+        $this->requireOpenDepartmentSession($branchId, (int) $receptionVisit->department_id, $shift);
+
+        $items = $receptionVisit->items()->get();
+        abort_if($items->isEmpty(), 422, 'This receipt has no assigned items to collect.');
+
+        $gross = round((float) $items->sum(fn ($item) => (float) $item->price), 2);
+        $discount = round((float) $items->sum(fn ($item) => (float) $item->discount_amount), 2);
+        $net = round($gross - $discount, 2);
+        [$patientAmount, $companyAmount] = $this->insuranceSplit($receptionVisit->insuranceProvider, $net);
+
+        abort_if($patientAmount <= 0, 422, 'This receipt has no patient share to collect.');
+
+        $splits = $this->buildPaymentSplits($data['payments']);
+        $paidTotal = round(array_sum(array_column($splits, 'amount')), 2);
+        if (abs($paidTotal - $patientAmount) > 0.01) {
+            throw ValidationException::withMessages([
+                'payments' => ['The payment split must equal the patient share of '.$patientAmount.'.'],
+            ]);
+        }
+
+        DB::transaction(function () use ($receptionVisit, $splits, $actor, $data) {
+            $firstMethod = $splits[0]['method'];
+
+            $receptionVisit->update([
+                'payment_splits' => $this->serializePaymentSplits($splits),
+                'payment_method_id' => $firstMethod->id,
+                'payment_method_code' => $firstMethod->code,
+                'payment_method_name_ar' => $firstMethod->name_ar,
+                'payment_method_name_en' => $firstMethod->name_en,
+                'collected_by' => $actor->id,
+                'notes' => $data['notes'] ?? $receptionVisit->notes,
+            ]);
+
+            $this->rebuildVisitFinancials($receptionVisit->fresh());
+        });
+
+        return ApiResponse::success($this->receiptPayload($receptionVisit->fresh()), 'Payment collected.');
     }
 
     public function show(ReceptionVisit $receptionVisit): JsonResponse
@@ -1484,6 +1545,22 @@ class ReceptionController extends Controller
         return $account;
     }
 
+    private function resolvePatientReceivableAccount(): Account
+    {
+        $account = Account::query()
+            ->where('code', '1013')
+            ->where('is_active', true)
+            ->first();
+
+        if (! $account) {
+            throw ValidationException::withMessages([
+                'account' => ['No active patient receivable account is configured.'],
+            ]);
+        }
+
+        return $account;
+    }
+
     /**
      * Create an encounter for a service so the patient appears in the doctor's
      * encounter list inside the same department.
@@ -1608,22 +1685,6 @@ class ReceptionController extends Controller
         $paymentQuery = Payment::query()
             ->where('reference', $visit->receipt_number)
             ->when($visit->invoice_id, fn ($query) => $query->where('invoice_id', $visit->invoice_id));
-        $hasPaymentRecords = $paymentQuery->exists();
-        $unpaidPatientShare = $patientAmount > 0 && ! $hasPaymentRecords;
-
-        if ($visit->invoice_id) {
-            $visit->invoice()->update([
-                'subtotal' => $gross,
-                'discount' => $discount,
-                'total' => $net,
-                'paid' => $unpaidPatientShare ? 0 : $patientAmount,
-                'balance' => $unpaidPatientShare ? $net : $companyAmount,
-                'status' => $unpaidPatientShare
-                    ? Invoice::STATUS_ISSUED
-                    : ($companyAmount > 0 ? Invoice::STATUS_PARTIAL : Invoice::STATUS_PAID),
-            ]);
-        }
-
         if ($patientAmount <= 0 || $splits === []) {
             $paymentQuery->delete();
             $visit->update([
@@ -1660,6 +1721,21 @@ class ReceptionController extends Controller
                 ]);
             }
 
+            if ($payments->count() < count($splits)) {
+                for ($index = $payments->count(); $index < count($splits); $index++) {
+                    $payments->push(Payment::create([
+                        'invoice_id' => $visit->invoice_id,
+                        'payment_number' => $this->sequences->next('payment', 'PAY', 6),
+                        'method' => $splits[$index]['method']->code,
+                        'amount' => $splits[$index]['amount'],
+                        'reference' => $visit->receipt_number,
+                        'paid_at' => now(),
+                        'collected_by' => $visit->collected_by,
+                        'notes' => 'Reception services and tests',
+                    ]));
+                }
+            }
+
             $firstPayment = $payments->first();
             $firstMethod = $splits[0]['method'];
             $visit->update([
@@ -1670,6 +1746,22 @@ class ReceptionController extends Controller
                 'payment_method_code' => $firstMethod->code,
                 'payment_method_name_ar' => $firstMethod->name_ar,
                 'payment_method_name_en' => $firstMethod->name_en,
+            ]);
+        }
+
+        $hasPaymentRecords = $paymentQuery->exists();
+        $unpaidPatientShare = $patientAmount > 0 && ! $hasPaymentRecords;
+
+        if ($visit->invoice_id) {
+            $visit->invoice()->update([
+                'subtotal' => $gross,
+                'discount' => $discount,
+                'total' => $net,
+                'paid' => $unpaidPatientShare ? 0 : $patientAmount,
+                'balance' => $unpaidPatientShare ? $net : $companyAmount,
+                'status' => $unpaidPatientShare
+                    ? Invoice::STATUS_ISSUED
+                    : ($companyAmount > 0 ? Invoice::STATUS_PARTIAL : Invoice::STATUS_PAID),
             ]);
         }
 
@@ -1716,6 +1808,17 @@ class ReceptionController extends Controller
                 'debit' => round((float) $split['amount'], 2),
                 'credit' => 0,
                 'description' => 'تحصيل: '.$split['method']->name_ar,
+                'reference_type' => 'RECEPTION_VISIT',
+                'reference_id' => $visit->id,
+            ]);
+        }
+
+        if ($splits === [] && $patientAmount > 0) {
+            $entry->lines()->create([
+                'account_id' => $this->resolvePatientReceivableAccount()->id,
+                'debit' => $patientAmount,
+                'credit' => 0,
+                'description' => 'مدين المريض: '.$visit->patient?->full_name_ar,
                 'reference_type' => 'RECEPTION_VISIT',
                 'reference_id' => $visit->id,
             ]);
@@ -1790,6 +1893,17 @@ class ReceptionController extends Controller
                 'debit' => round((float) $split['amount'], 2),
                 'credit' => 0,
                 'description' => 'تحصيل: '.$split['method']->name_ar,
+                'reference_type' => 'RECEPTION_VISIT',
+                'reference_id' => $visit->id,
+            ]);
+        }
+
+        if ($splits === [] && $patientAmount > 0) {
+            $entry->lines()->create([
+                'account_id' => $this->resolvePatientReceivableAccount()->id,
+                'debit' => $patientAmount,
+                'credit' => 0,
+                'description' => 'مدين المريض: '.$visit->patient?->full_name_ar,
                 'reference_type' => 'RECEPTION_VISIT',
                 'reference_id' => $visit->id,
             ]);
