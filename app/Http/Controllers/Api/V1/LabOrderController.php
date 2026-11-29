@@ -8,6 +8,7 @@ use App\Domains\Insurance\Models\PatientInsurance;
 use App\Domains\Laboratory\Models\LabOrder;
 use App\Domains\Laboratory\Models\LabOrderItem;
 use App\Domains\Laboratory\Models\LabTest;
+use App\Domains\Reception\Models\ReceptionVisitItem;
 use App\Domains\Settings\Models\Setting;
 use App\Http\Controllers\Controller;
 use App\Support\Http\ApiResponse;
@@ -120,25 +121,33 @@ class LabOrderController extends Controller
             ->orderBy('id')
             ->get();
 
-        // Expose the device assigned to each test so the UI never asks the user
-        // to choose one; the mapping comes from the lab device settings.
-        $orders->each(function (LabOrder $order): void {
-            $order->items->each(function (LabOrderItem $item): void {
+        // Payment state must come from this sample's reception visit, never
+        // from an unrelated invoice of the same patient.
+        $visitItems = ReceptionVisitItem::query()
+            ->with('visit.invoice')
+            ->where('type', ReceptionVisitItem::TYPE_LAB)
+            ->whereIn('reference_id', $orders->pluck('id'))
+            ->get()
+            ->keyBy('reference_id');
+
+        $unpaidOrderIds = $visitItems
+            ->filter(fn (ReceptionVisitItem $visitItem) => $this->invoiceIsUnpaid($visitItem->visit?->invoice))
+            ->pluck('reference_id')
+            ->flip();
+
+        // Expose the device assigned to each test and whether its visit is paid,
+        // so the UI never asks the user to choose one or guess the payment state.
+        $orders->each(function (LabOrder $order) use ($unpaidOrderIds): void {
+            $order->items->each(function (LabOrderItem $item) use ($unpaidOrderIds): void {
                 $item->setRelation(
                     'assigned_device',
                     $item->test->devices->firstWhere('status', 'active'),
                 );
+                $item->setAttribute('is_paid', ! $unpaidOrderIds->has($item->lab_order_id));
             });
         });
 
         $patientIds = $orders->pluck('patient_id')->unique()->all();
-
-        $invoices = Invoice::query()
-            ->whereIn('patient_id', $patientIds)
-            ->where('status', '!=', Invoice::STATUS_CANCELLED)
-            ->orderByDesc('id')
-            ->get()
-            ->groupBy('patient_id');
 
         $policies = PatientInsurance::query()
             ->with('provider:id,code,name,coverage_percent')
@@ -148,8 +157,8 @@ class LabOrderController extends Controller
             ->get()
             ->groupBy('patient_id');
 
-        $rows = $orders->map(function (LabOrder $order) use ($invoices, $policies): array {
-            $invoice = $invoices->get($order->patient_id)?->first();
+        $rows = $orders->map(function (LabOrder $order) use ($visitItems, $policies): array {
+            $invoice = $visitItems->get($order->id)?->visit?->invoice;
             $policy = $policies->get($order->patient_id)?->first();
 
             return [
@@ -391,7 +400,9 @@ class LabOrderController extends Controller
         abort_if($item->status === LabOrderItem::STATUS_APPROVED, 422, 'Approved results cannot be changed.');
 
         $data = $request->validate([
-            'result_value' => ['required', 'string'],
+            'result_value' => (bool) Setting::get('lab_allow_empty_results', false)
+                ? ['nullable', 'string']
+                : ['required', 'string'],
             'result_unit' => ['nullable', 'string', 'max:30'],
             'flag' => ['nullable', 'string', 'max:20'],
             'notes' => ['nullable', 'string'],
@@ -456,9 +467,7 @@ class LabOrderController extends Controller
     {
         abort_if($item->status !== LabOrderItem::STATUS_ENTERED, 422, 'Only entered results can be approved.');
 
-        if (! (bool) Setting::get('lab_allow_empty_results', false)) {
-            abort_unless($this->itemHasResults($item), 422, 'لا يمكن اعتماد نتيجة تحتوي حقولاً فارغة.');
-        }
+        $this->assertCanApprove($item);
 
         $item->update([
             'status' => LabOrderItem::STATUS_APPROVED,
@@ -477,6 +486,71 @@ class LabOrderController extends Controller
         }
 
         return ApiResponse::success($item->fresh(['test', 'approvedBy']), 'Result approved.');
+    }
+
+    /**
+     * Approve every entered result of one sample in a single operation.
+     */
+    public function approveOrderResults(Request $request, LabOrder $order): JsonResponse
+    {
+        $order->loadMissing('items.test.parameters', 'items.values.parameter');
+
+        abort_if($order->items->isEmpty(), 422, 'لا توجد فحوصات في هذه العينة.');
+
+        $pendingItems = $order->items->filter(
+            fn (LabOrderItem $item) => $item->status !== LabOrderItem::STATUS_APPROVED,
+        );
+
+        if ($pendingItems->isEmpty()) {
+            return ApiResponse::success(
+                $this->freshApprovedOrder($order),
+                'كل نتائج هذه العينة معتمدة بالفعل.',
+            );
+        }
+
+        if (! (bool) Setting::get('lab_allow_unpaid_approval', false) && $this->orderIsUnpaid($order)) {
+            abort(422, 'لا يمكن اعتماد نتيجة عينة غير مدفوعة.');
+        }
+
+        foreach ($pendingItems as $item) {
+            $this->assertCanApprove($item);
+            abort_if($item->status !== LabOrderItem::STATUS_ENTERED, 422, 'يجب إدخال كل نتائج العينة قبل اعتمادها.');
+        }
+
+        DB::transaction(function () use ($order, $pendingItems, $request): void {
+            foreach ($pendingItems as $item) {
+                $item->update([
+                    'status' => LabOrderItem::STATUS_APPROVED,
+                    'approved_by' => $request->user()->id,
+                    'approved_at' => now(),
+                    'printed_at' => null,
+                    'printed_by' => null,
+                ]);
+            }
+
+            $order->update([
+                'status' => LabOrder::STATUS_COMPLETED,
+                'completed_at' => now(),
+            ]);
+        });
+
+        return ApiResponse::success(
+            $this->freshApprovedOrder($order),
+            'تم اعتماد كل نتائج العينة.',
+        );
+    }
+
+    private function freshApprovedOrder(LabOrder $order): LabOrder
+    {
+        $fresh = $order->fresh([
+            'patient', 'doctor', 'branch',
+            'items.test.parameters', 'items.values.parameter',
+            'items.approvedByUser', 'items.enteredByUser',
+        ]);
+
+        $fresh->setAttribute('visit_number', $fresh->visitNumber());
+
+        return $fresh;
     }
 
     /**
@@ -527,6 +601,50 @@ class LabOrderController extends Controller
             $order->fresh(['patient', 'doctor', 'branch', 'items.test.parameters', 'items.values.parameter', 'items.approvedByUser', 'items.enteredByUser']),
             'تم تسجيل طباعة النتيجة كاملة.',
         );
+    }
+
+    private function assertCanApprove(LabOrderItem $item): void
+    {
+        if (! (bool) Setting::get('lab_allow_empty_results', false)) {
+            abort_unless($this->itemHasResults($item), 422, 'لا يمكن اعتماد نتيجة تحتوي حقولاً فارغة.');
+        }
+
+        if (! (bool) Setting::get('lab_allow_unpaid_approval', false) && $this->itemIsUnpaid($item)) {
+            abort(422, 'لا يمكن اعتماد نتيجة فحص غير مدفوع.');
+        }
+    }
+
+    private function itemIsUnpaid(LabOrderItem $item): bool
+    {
+        $item->loadMissing('order');
+        $order = $item->order;
+
+        return $order ? $this->orderIsUnpaid($order) : false;
+    }
+
+    private function orderIsUnpaid(LabOrder $order): bool
+    {
+        $visitItem = ReceptionVisitItem::query()
+            ->with('visit.invoice')
+            ->where('type', ReceptionVisitItem::TYPE_LAB)
+            ->where('reference_id', $order->id)
+            ->first();
+
+        // Standalone lab orders are not tied to a reception invoice.
+        if (! $visitItem) {
+            return false;
+        }
+
+        return $this->invoiceIsUnpaid($visitItem->visit?->invoice);
+    }
+
+    private function invoiceIsUnpaid(?Invoice $invoice): bool
+    {
+        if (! $invoice || $invoice->status === Invoice::STATUS_CANCELLED) {
+            return true;
+        }
+
+        return $invoice->status !== Invoice::STATUS_PAID || (float) $invoice->balance > 0.01;
     }
 
     private function itemHasResults(LabOrderItem $item): bool

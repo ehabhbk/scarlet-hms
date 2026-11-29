@@ -470,6 +470,9 @@ Route::prefix('v1')->group(function () {
         Route::post('lab-order-items/{item}/approve', [LabOrderController::class, 'approveResult'])
             ->middleware('permission:laboratory.approve')
             ->name('api.lab-order-items.approve');
+        Route::post('lab-orders/{order}/approve-all', [LabOrderController::class, 'approveOrderResults'])
+            ->middleware('permission:laboratory.approve')
+            ->name('api.lab-orders.approve-all');
         Route::post('lab-order-items/{item}/unapprove', [LabOrderController::class, 'unapproveResult'])
             ->middleware('permission:laboratory.approve')
             ->name('api.lab-order-items.unapprove');
