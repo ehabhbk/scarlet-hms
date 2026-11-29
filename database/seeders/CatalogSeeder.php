@@ -266,7 +266,7 @@ class CatalogSeeder extends Seeder
                 $p('ABO', 'ABO Group', 'group', 'A/B/AB/O', 'A'),
                 $p('RH', 'Rh Factor', 'Negative/Positive', 'Positive', 'Positive'),
             ]),
-            'URINALYSIS' => $test('Urine General', 'urine', null, null, 180, [
+            'UG' => $test('Urine General', 'urine', null, null, 180, [
                 $p('COLOR', 'Color', '—', 'Straw', 'Straw'),
                 $p('APPEAR', 'Appearance', '—', 'Clear', 'Clear'),
                 $p('SG', 'Specific Gravity', 'SG', '1.005 - 1.030', '1.020'),
@@ -348,7 +348,7 @@ class CatalogSeeder extends Seeder
             ['CHEM-01', 'محلل الكيمياء الحيوية', 'Hitachi', '902', 'ASTM', ['GLU', 'CREA', 'UREA', 'ALT', 'AST']],
             ['ISE-01', 'محلل الإلكترولايتات', 'Roche', 'ISE-900', 'HL7', ['NA', 'K', 'CL']],
             ['HORM-01', 'محلل الهرمونات', 'Roche', 'Cobas e411', 'HL7', ['TSH', 'T3', 'T4', 'PROL']],
-            ['URINE-01', 'Urine Analyzer', 'Sysmex', 'UF-100', 'ASTM', ['URINALYSIS']],
+            ['URINE-01', 'Urine Analyzer', 'Sysmex', 'UF-100', 'ASTM', ['UG']],
         ];
 
         foreach ($devices as [$code, $name, $manufacturer, $model, $protocol, $testCodes]) {

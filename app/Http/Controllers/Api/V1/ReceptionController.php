@@ -408,7 +408,7 @@ class ReceptionController extends Controller
             ]);
         }
 
-        $queueDate = today()->toDateString();
+        $queueDate = $this->shiftDate($shift);
         $receiptNumber = $this->sequences->next('reception_receipt', 'RC', 6);
 
         $visit = DB::transaction(function () use (
@@ -425,9 +425,9 @@ class ReceptionController extends Controller
             }
 
             $queueNumber = $this->sequences->nextNumber(
-                'queue:'.$branchId.':'.$department->id.':'.$queueDate,
-                'Q',
-                3
+                'reception_queue:'.$shift->id.':'.$department->id,
+                '',
+                1
             );
 
             $queueTicket = QueueTicket::create([
@@ -436,7 +436,7 @@ class ReceptionController extends Controller
                 'department_id' => $department->id,
                 'patient_id' => $patient->id,
                 'number' => $queueNumber,
-                'prefix' => 'Q',
+                'prefix' => '',
                 'status' => QueueTicket::STATUS_WAITING,
                 'priority' => QueueTicket::PRIORITY_NORMAL,
                 'created_by' => $actor->id,
@@ -518,7 +518,7 @@ class ReceptionController extends Controller
                 'payment_id' => $payment?->id,
                 'queue_ticket_id' => $queueTicket->id,
                 'queue_number' => $queueNumber,
-                'queue_prefix' => 'Q',
+                'queue_prefix' => '',
                 'queue_date' => $queueDate,
                 'collected_by' => $actor->id,
                 'notes' => $data['notes'] ?? null,
@@ -2115,7 +2115,9 @@ class ReceptionController extends Controller
             'shift_number' => $visit->shift?->shift_number,
             'queue_ticket_id' => $visit->queue_ticket_id,
             'queue_number' => $visit->queue_number,
-            'queue_label' => $visit->queue_prefix.str_pad((string) $visit->queue_number, 3, '0', STR_PAD_LEFT),
+            'queue_label' => $visit->queue_prefix
+                ? $visit->queue_prefix.str_pad((string) $visit->queue_number, 3, '0', STR_PAD_LEFT)
+                : (string) $visit->queue_number,
             'queue_status' => $visit->queueTicket?->status,
             'queue_date' => $visit->queue_date?->toDateString(),
             'patient' => [

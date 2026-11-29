@@ -358,9 +358,11 @@ class QueueService
     private function publicTicket(QueueTicket $ticket): array
     {
         return [
+            'id' => $ticket->id,
             'number' => $ticket->displayNumber(),
             'status' => $ticket->status,
             'priority' => $ticket->priority,
+            'called_at' => $ticket->called_at?->toIso8601String(),
             'department_ar' => $ticket->department?->name_ar,
             'department_en' => $ticket->department?->name_en,
             'doctor' => $ticket->doctor?->name,

@@ -5,6 +5,7 @@ namespace Tests\Feature\Api;
 use App\Domains\Accounting\Models\JournalEntry;
 use App\Domains\Accounting\Models\PaymentMethod;
 use App\Domains\Encounters\Models\Encounter;
+use App\Domains\Identity\Models\Department;
 use App\Domains\Identity\Models\User;
 use App\Domains\Insurance\Models\InsuranceProvider;
 use App\Domains\Laboratory\Models\LabTest;
@@ -444,8 +445,62 @@ class ReceptionWorkflowTest extends ApiTestCase
 
         $board = $this->getJson('/api/v1/public/queues/'.$this->branch->id.'?department_id='.$this->department->id)
             ->assertOk()
-            ->assertJsonPath('data.current.number', $queueLabel);
+            ->assertJsonPath('data.current.number', $queueLabel)
+            ->assertJsonPath('data.current.status', QueueTicket::STATUS_CALLED);
+        $this->assertNotNull($board->json('data.current.called_at'));
         $this->assertStringNotContainsString('Queue Call Patient', json_encode($board->json()));
+    }
+
+    public function test_queue_numbers_restart_at_one_for_each_department_in_a_shift(): void
+    {
+        $admin = $this->actingAsRole('hospital_admin');
+        $emergency = Department::query()->where('code', 'EMR')->firstOrFail();
+
+        $this->postJson('/api/v1/reception/shifts/open')->assertCreated();
+        $this->postJson('/api/v1/reception/departments/'.$this->department->id.'/open')->assertCreated();
+        $this->postJson('/api/v1/reception/departments/'.$emergency->id.'/open')->assertCreated();
+        Sanctum::actingAs($admin, ['*']);
+
+        $first = $this->postJson('/api/v1/reception/visits', [
+            'name' => 'Internal One',
+            'phone' => '0500000021',
+            'gender' => 'male',
+            'age' => 35,
+            'address' => 'Internal address',
+            'department_id' => $this->department->id,
+        ])->assertCreated();
+
+        $second = $this->postJson('/api/v1/reception/visits', [
+            'name' => 'Emergency One',
+            'phone' => '0500000022',
+            'gender' => 'female',
+            'age' => 36,
+            'address' => 'Emergency address',
+            'department_id' => $emergency->id,
+        ])->assertCreated();
+
+        $third = $this->postJson('/api/v1/reception/visits', [
+            'name' => 'Internal Two',
+            'phone' => '0500000023',
+            'gender' => 'male',
+            'age' => 37,
+            'address' => 'Internal address 2',
+            'department_id' => $this->department->id,
+        ])->assertCreated();
+
+        $this->assertSame('1', $first->json('data.queue_label'));
+        $this->assertSame('1', $second->json('data.queue_label'));
+        $this->assertSame('2', $third->json('data.queue_label'));
+        $this->assertSame('1', (string) $first->json('data.queue_number'));
+        $this->assertSame('', (string) $first->json('data.queue_prefix'));
+        $this->assertNotSame($first->json('data.receipt_number'), $second->json('data.receipt_number'));
+        $this->assertStringStartsWith('RC-', (string) $first->json('data.receipt_number'));
+    }
+
+    public function test_catalog_uses_ug_code_for_urine_general(): void
+    {
+        $this->assertNotNull(LabTest::query()->where('code', 'UG')->where('name_en', 'Urine General')->first());
+        $this->assertNull(LabTest::query()->where('code', 'URINALYSIS')->first());
     }
 
     public function test_open_departments_are_listed_on_the_shift_date(): void

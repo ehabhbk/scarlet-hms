@@ -113,6 +113,10 @@ class QueueTicket extends Model
 
     public function displayNumber(): string
     {
+        if (! $this->prefix) {
+            return (string) $this->number;
+        }
+
         return $this->prefix.str_pad((string) $this->number, 3, '0', STR_PAD_LEFT);
     }
 }
