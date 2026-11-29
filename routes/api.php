@@ -236,6 +236,9 @@ Route::prefix('v1')->group(function () {
         Route::post('reception/visits', [ReceptionController::class, 'store'])
             ->middleware('permission:reception.manage|payments.collect')
             ->name('api.reception.visits.store');
+        Route::post('reception/visits/pay-all', [ReceptionController::class, 'collectAllPayments'])
+            ->middleware('permission:reception.manage|payments.collect')
+            ->name('api.reception.visits.pay-all');
         Route::get('reception/visits/{receptionVisit}', [ReceptionController::class, 'show'])
             ->middleware('permission:reception.view')
             ->name('api.reception.visits.show');

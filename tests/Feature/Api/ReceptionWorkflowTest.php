@@ -305,6 +305,64 @@ class ReceptionWorkflowTest extends ApiTestCase
             'discount_value' => 10,
         ])->assertOk();
         $this->assertJournalBalanced($extraVisitId);
+
+        $summary = $this->getJson('/api/v1/reception/shifts/current')->assertOk();
+        $staff = collect($summary->json('data.totals.by_staff'));
+        $this->assertTrue($staff->contains(fn (array $entry) => $entry['id'] === $this->doctor->id && $entry['role'] === 'doctor'));
+        $this->assertTrue($staff->contains(fn (array $entry) => $entry['id'] === $this->nurse->id && $entry['role'] === 'nurse'));
+    }
+
+    public function test_all_assigned_receipts_can_be_paid_together(): void
+    {
+        $admin = $this->actingAsRole('hospital_admin');
+
+        $this->postJson('/api/v1/reception/shifts/open')->assertCreated();
+        $this->postJson('/api/v1/reception/departments/'.$this->department->id.'/open')->assertCreated();
+        Sanctum::actingAs($admin, ['*']);
+
+        $cash = PaymentMethod::query()->where('code', 'cash')->firstOrFail();
+        $consult = Service::query()->where('code', 'CONSULT')->firstOrFail();
+        $follow = Service::query()->where('code', 'FOLLOW')->firstOrFail();
+
+        $register = $this->postJson('/api/v1/reception/visits', [
+            'name' => 'Pay All Patient',
+            'phone' => '0500000010',
+            'gender' => 'female',
+            'age' => 28,
+            'address' => 'Pay all address',
+            'department_id' => $this->department->id,
+        ])->assertCreated();
+        $patientVisitId = (int) $register->json('data.id');
+
+        $first = $this->postJson('/api/v1/reception/visits/'.$patientVisitId.'/items', [
+            'service_ids' => [$consult->id],
+            'assign_only' => true,
+        ])->assertCreated();
+        $second = $this->postJson('/api/v1/reception/visits/'.$patientVisitId.'/items', [
+            'service_ids' => [$follow->id],
+            'assign_only' => true,
+        ])->assertCreated();
+
+        $visitIds = [(int) $first->json('data.id'), (int) $second->json('data.id')];
+        foreach ($visitIds as $visitId) {
+            $before = $this->getJson('/api/v1/reception/visits/'.$visitId)->assertOk()->json('data');
+            $this->assertCount(0, $before['payments']);
+            $this->assertJournalBalanced($visitId);
+        }
+
+        $paid = $this->postJson('/api/v1/reception/visits/pay-all', [
+            'visit_ids' => $visitIds,
+            'payments' => [
+                ['payment_method_id' => $cash->id, 'amount' => 500],
+            ],
+        ])->assertOk();
+
+        $this->assertCount(2, $paid->json('data'));
+        foreach ($visitIds as $visitId) {
+            $after = $this->getJson('/api/v1/reception/visits/'.$visitId)->assertOk()->json('data');
+            $this->assertCount(1, $after['payments']);
+            $this->assertJournalBalanced($visitId);
+        }
     }
 
     public function test_open_departments_are_listed_on_the_shift_date(): void

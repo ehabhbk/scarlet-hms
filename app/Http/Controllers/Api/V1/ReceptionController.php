@@ -975,7 +975,7 @@ class ReceptionController extends Controller
         $gross = round((float) $items->sum(fn ($item) => (float) $item->price), 2);
         $discount = round((float) $items->sum(fn ($item) => (float) $item->discount_amount), 2);
         $net = round($gross - $discount, 2);
-        [$patientAmount, $companyAmount] = $this->insuranceSplit($receptionVisit->insuranceProvider, $net);
+        [$patientAmount] = $this->insuranceSplit($receptionVisit->insuranceProvider, $net);
 
         abort_if($patientAmount <= 0, 422, 'This receipt has no patient share to collect.');
 
@@ -987,23 +987,89 @@ class ReceptionController extends Controller
             ]);
         }
 
-        DB::transaction(function () use ($receptionVisit, $splits, $actor, $data) {
-            $firstMethod = $splits[0]['method'];
+        $visit = DB::transaction(fn () => $this->applyPaymentSplits($receptionVisit, $splits, $actor, $data['notes'] ?? null));
 
-            $receptionVisit->update([
-                'payment_splits' => $this->serializePaymentSplits($splits),
-                'payment_method_id' => $firstMethod->id,
-                'payment_method_code' => $firstMethod->code,
-                'payment_method_name_ar' => $firstMethod->name_ar,
-                'payment_method_name_en' => $firstMethod->name_en,
-                'collected_by' => $actor->id,
-                'notes' => $data['notes'] ?? $receptionVisit->notes,
+        return ApiResponse::success($this->receiptPayload($visit), 'Payment collected.');
+    }
+
+    /**
+     * Pay all assigned receipts for the selected patient in one transaction.
+     */
+    public function collectAllPayments(Request $request): JsonResponse
+    {
+        $data = $request->validate([
+            'visit_ids' => ['required', 'array', 'min:1'],
+            'visit_ids.*' => ['integer'],
+            'payments' => ['required', 'array', 'min:1'],
+            'payments.*.payment_method_id' => ['required', 'integer', Rule::exists('payment_methods', 'id')->where('is_active', true)],
+            'payments.*.amount' => ['required', 'numeric', 'min:0'],
+            'notes' => ['nullable', 'string', 'max:500'],
+        ]);
+
+        $visitIds = array_values(array_unique(array_map('intval', $data['visit_ids'])));
+        $visits = ReceptionVisit::query()->whereIn('id', $visitIds)->get()->keyBy('id');
+        abort_if($visits->count() !== count($visitIds), 422, 'One or more receipts were not found.');
+
+        $actor = $request->user();
+        $branchId = $this->branchId($request);
+        $shift = $this->currentOpenShift($branchId);
+        abort_if(! $shift, 422, 'Open a reception shift before collecting payment.');
+
+        $totalPatientAmount = 0.0;
+        $orderedVisits = [];
+
+        foreach ($visitIds as $id) {
+            $visit = $visits->get($id);
+            $this->assertVisitEditable($request, $visit);
+            $this->requireOpenDepartmentSession($branchId, (int) $visit->department_id, $shift);
+
+            $items = $visit->items()->get();
+            abort_if($items->isEmpty(), 422, 'One of the receipts has no assigned items to collect.');
+
+            $gross = round((float) $items->sum(fn ($item) => (float) $item->price), 2);
+            $discount = round((float) $items->sum(fn ($item) => (float) $item->discount_amount), 2);
+            $net = round($gross - $discount, 2);
+            [$patientAmount] = $this->insuranceSplit($visit->insuranceProvider, $net);
+            abort_if($patientAmount <= 0, 422, 'One of the receipts has no patient share to collect.');
+
+            $totalPatientAmount = round($totalPatientAmount + $patientAmount, 2);
+            $orderedVisits[] = $visit;
+        }
+
+        $splits = $this->buildPaymentSplits($data['payments']);
+        $paidTotal = round(array_sum(array_column($splits, 'amount')), 2);
+        if (abs($paidTotal - $totalPatientAmount) > 0.01) {
+            throw ValidationException::withMessages([
+                'payments' => ['The payment split must equal the total patient share of '.$totalPatientAmount.'.'],
             ]);
+        }
 
-            $this->rebuildVisitFinancials($receptionVisit->fresh());
-        });
+        $updated = DB::transaction(fn () => collect($orderedVisits)
+            ->map(fn (ReceptionVisit $visit) => $this->applyPaymentSplits($visit, $splits, $actor, $data['notes'] ?? null)));
 
-        return ApiResponse::success($this->receiptPayload($receptionVisit->fresh()), 'Payment collected.');
+        return ApiResponse::success(
+            $updated->map(fn (ReceptionVisit $visit) => $this->receiptPayload($visit))->all(),
+            'All receipts paid.'
+        );
+    }
+
+    private function applyPaymentSplits(ReceptionVisit $visit, array $splits, $actor, ?string $notes = null): ReceptionVisit
+    {
+        $firstMethod = $splits[0]['method'];
+
+        $visit->update([
+            'payment_splits' => $this->serializePaymentSplits($splits),
+            'payment_method_id' => $firstMethod->id,
+            'payment_method_code' => $firstMethod->code,
+            'payment_method_name_ar' => $firstMethod->name_ar,
+            'payment_method_name_en' => $firstMethod->name_en,
+            'collected_by' => $actor->id,
+            'notes' => $notes ?? $visit->notes,
+        ]);
+
+        $this->rebuildVisitFinancials($visit->fresh());
+
+        return $visit->fresh();
     }
 
     public function show(ReceptionVisit $receptionVisit): JsonResponse
@@ -2153,6 +2219,8 @@ class ReceptionController extends Controller
         $byUser = [];
         $byDepartment = [];
         $byInsuranceProvider = [];
+        $byStaff = [];
+        $staffTotals = [];
 
         $gross = 0;
         $discount = 0;
@@ -2226,6 +2294,55 @@ class ReceptionController extends Controller
                 $byInsuranceProvider[$provider->id]['amount'] += $insuranceAmount;
                 $byInsuranceProvider[$provider->id]['count'] += 1;
             }
+
+            foreach ($visit->items as $item) {
+                if ($item->type !== ReceptionVisitItem::TYPE_SERVICE) {
+                    continue;
+                }
+
+                $net = round((float) $item->net_price, 2);
+                if ($net <= 0) {
+                    continue;
+                }
+
+                $doctorId = ! empty($item->doctor_id) ? (int) $item->doctor_id : null;
+                $nurseIds = array_values(array_unique(array_filter(array_map(
+                    'intval',
+                    array_merge($item->nurse_ids ?? [], $item->nurse_id ? [$item->nurse_id] : []),
+                ))));
+
+                if ($doctorId) {
+                    if (! isset($staffTotals[$doctorId])) {
+                        $staffTotals[$doctorId] = ['role' => 'doctor', 'amount' => 0, 'count' => 0];
+                    }
+                    $staffTotals[$doctorId]['amount'] += $net;
+                    $staffTotals[$doctorId]['count'] += 1;
+                }
+
+                if ($nurseIds !== []) {
+                    $nurseShare = round($net / count($nurseIds), 2);
+                    foreach ($nurseIds as $nurseId) {
+                        if (! isset($staffTotals[$nurseId])) {
+                            $staffTotals[$nurseId] = ['role' => 'nurse', 'amount' => 0, 'count' => 0];
+                        }
+                        $staffTotals[$nurseId]['amount'] += $nurseShare;
+                        $staffTotals[$nurseId]['count'] += 1;
+                    }
+                }
+            }
+        }
+
+        $staffNames = $staffTotals !== []
+            ? User::query()->whereIn('id', array_keys($staffTotals))->pluck('name', 'id')
+            : collect();
+        foreach ($staffTotals as $staffId => $entry) {
+            $byStaff[] = [
+                'id' => (int) $staffId,
+                'name' => $staffNames->get($staffId) ?: '—',
+                'role' => $entry['role'],
+                'amount' => round((float) $entry['amount'], 2),
+                'count' => (int) $entry['count'],
+            ];
         }
 
         return [
@@ -2253,6 +2370,7 @@ class ReceptionController extends Controller
                 'by_user' => array_values($byUser),
                 'by_department' => array_values($byDepartment),
                 'by_insurance_provider' => array_values($byInsuranceProvider),
+                'by_staff' => $byStaff,
             ],
         ];
     }
