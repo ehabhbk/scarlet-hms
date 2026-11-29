@@ -18,7 +18,7 @@ class LabOrder extends Model
     public const STATUS_CANCELLED = 'cancelled';
 
     protected $fillable = [
-        'order_number', 'patient_id', 'encounter_id', 'branch_id',
+        'order_number', 'registration_number', 'patient_id', 'encounter_id', 'branch_id',
         'doctor_id', 'status', 'ordered_at', 'completed_at', 'notes',
     ];
 

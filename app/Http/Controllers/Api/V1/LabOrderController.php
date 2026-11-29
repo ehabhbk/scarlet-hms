@@ -155,6 +155,7 @@ class LabOrderController extends Controller
             return [
                 'id' => $order->id,
                 'order_number' => $order->order_number,
+                'registration_number' => $order->registration_number,
                 'status' => $order->status,
                 'ordered_at' => $order->ordered_at,
                 'notes' => $order->notes,
@@ -242,6 +243,7 @@ class LabOrderController extends Controller
             return [
                 'id' => $order->id,
                 'order_number' => $order->order_number,
+                'registration_number' => $order->registration_number,
                 'status' => $order->status,
                 'ordered_at' => $order->ordered_at,
                 'notes' => $order->notes,

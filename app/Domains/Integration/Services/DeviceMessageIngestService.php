@@ -341,7 +341,9 @@ class DeviceMessageIngestService
             return null;
         }
 
-        $orderNumber = (string) $order->order_number;
+        // Reception-created lab orders use the global registration number as
+        // their device/barcode reference; standalone orders keep order_number.
+        $orderNumber = (string) ($order->registration_number ?? $order->order_number);
         $mrn = $order->patient?->mrn;
 
         $messages = LabDeviceMessage::query()
@@ -689,7 +691,13 @@ class DeviceMessageIngestService
         }
 
         if (filled($orderNumber)) {
-            $order = LabOrder::query()->where('order_number', $orderNumber)->first();
+            $order = LabOrder::query()
+                ->where('registration_number', $orderNumber)
+                ->first();
+
+            if (! $order) {
+                $order = LabOrder::query()->where('order_number', $orderNumber)->first();
+            }
 
             if ($order) {
                 $item = $order->items()

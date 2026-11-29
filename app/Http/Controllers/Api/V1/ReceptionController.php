@@ -71,6 +71,7 @@ class ReceptionController extends Controller
             $like = '%'.$search.'%';
             $query->where(function ($query) use ($like) {
                 $query->where('receipt_number', 'like', $like)
+                    ->orWhere('registration_number', 'like', $like)
                     ->orWhere('service_name_ar', 'like', $like)
                     ->orWhereHas('patient', fn ($q) => $q->search($like));
             });
@@ -410,11 +411,12 @@ class ReceptionController extends Controller
 
         $queueDate = $this->shiftDate($shift);
         $receiptNumber = $this->sequences->next('reception_receipt', 'RC', 6);
+        $registrationNumber = $this->sequences->nextNumber('reception_registration', '', 1);
 
         $visit = DB::transaction(function () use (
             $data, $actor, $branchId, $shift, $session, $department, $service, $paymentMethod,
             $revenueAccount, $provider, $gross, $patientAmount, $companyAmount,
-            $queueDate, $receiptNumber
+            $queueDate, $receiptNumber, $registrationNumber
         ) {
             $patient = ! empty($data['patient_id'])
                 ? Patient::query()->findOrFail($data['patient_id'])
@@ -493,6 +495,7 @@ class ReceptionController extends Controller
 
             $visit = ReceptionVisit::create([
                 'receipt_number' => $receiptNumber,
+                'registration_number' => $registrationNumber,
                 'kind' => $service ? ReceptionVisit::KIND_SERVICE : ReceptionVisit::KIND_REGISTRATION,
                 'parent_visit_id' => null,
                 'patient_id' => $patient->id,
@@ -786,16 +789,25 @@ class ReceptionController extends Controller
 
         $receiptNumber = $this->sequences->next('reception_receipt', 'RC', 6);
 
+        $registrationNumber = $receptionVisit->parent_visit_id
+            ? (ReceptionVisit::query()->where('id', $receptionVisit->parent_visit_id)->value('registration_number')
+                ?? $receptionVisit->registration_number)
+            : $receptionVisit->registration_number;
+        if (! $registrationNumber) {
+            $registrationNumber = $this->sequences->nextNumber('reception_registration', '', 1);
+        }
+
         $visit = DB::transaction(function () use (
             $receptionVisit, $data, $actor, $shift, $session, $assignOnly, $paymentMethod, $paymentSplits, $provider,
             $lines, $credits, $gross, $discountTotal, $net, $patientAmount, $companyAmount,
-            $receiptNumber, $labTests, $studies
+            $receiptNumber, $registrationNumber, $labTests, $studies
         ) {
             foreach ($lines as &$line) {
                 if ($line['lab_test_id']) {
                     $test = $labTests->get($line['lab_test_id']);
                     $order = LabOrder::create([
                         'order_number' => (string) $this->sequences->nextNumber('lab_order', '', 1),
+                        'registration_number' => $registrationNumber,
                         'patient_id' => $receptionVisit->patient_id,
                         'branch_id' => $receptionVisit->branch_id,
                         'doctor_id' => $actor->id,
@@ -808,7 +820,7 @@ class ReceptionController extends Controller
                         'status' => LabOrderItem::STATUS_PENDING,
                         'result_unit' => $test?->unit,
                     ]);
-                    $line['reference_number'] = $order->order_number;
+                    $line['reference_number'] = (string) $registrationNumber;
                     $line['reference_id'] = $order->id;
                 } elseif ($line['study_id']) {
                     $study = $studies->get($line['study_id']);
@@ -883,6 +895,7 @@ class ReceptionController extends Controller
             $firstLine = $lines[0];
             $visit = ReceptionVisit::create([
                 'receipt_number' => $receiptNumber,
+                'registration_number' => $registrationNumber,
                 'kind' => ReceptionVisit::KIND_EXTRA,
                 'parent_visit_id' => $receptionVisit->parent_visit_id ?: $receptionVisit->id,
                 'patient_id' => $receptionVisit->patient_id,
@@ -2152,6 +2165,7 @@ class ReceptionController extends Controller
         return [
             'id' => $visit->id,
             'receipt_number' => $visit->receipt_number,
+            'registration_number' => $visit->registration_number,
             'is_editable' => $this->visitEditable($visit),
             'kind' => $visit->kind,
             'parent_visit_id' => $visit->parent_visit_id,
@@ -2215,6 +2229,7 @@ class ReceptionController extends Controller
                 'patient_amount' => $item->patient_amount,
                 'insurance_amount' => $item->insurance_amount,
                 'quantity' => $item->quantity,
+                'reference_id' => $item->reference_id,
                 'reference_number' => $item->reference_number,
                 'doctor_id' => $item->doctor_id,
                 'doctor_name' => $item->doctor?->name,

@@ -27,6 +27,7 @@ class ReceptionVisit extends Model
 
     protected $fillable = [
         'receipt_number',
+        'registration_number',
         'kind',
         'parent_visit_id',
         'patient_id',
@@ -68,6 +69,7 @@ class ReceptionVisit extends Model
             'patient_amount' => 'decimal:2',
             'insurance_company_amount' => 'decimal:2',
             'discount_amount' => 'decimal:2',
+            'registration_number' => 'integer',
             'queue_number' => 'integer',
             'queue_date' => 'date',
             'payment_splits' => 'array',

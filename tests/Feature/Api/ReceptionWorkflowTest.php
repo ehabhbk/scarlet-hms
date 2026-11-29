@@ -8,6 +8,7 @@ use App\Domains\Encounters\Models\Encounter;
 use App\Domains\Identity\Models\Department;
 use App\Domains\Identity\Models\User;
 use App\Domains\Insurance\Models\InsuranceProvider;
+use App\Domains\Laboratory\Models\LabOrder;
 use App\Domains\Laboratory\Models\LabTest;
 use App\Domains\Patients\Models\Patient;
 use App\Domains\Radiology\Models\RadiologyStudy;
@@ -585,6 +586,56 @@ class ReceptionWorkflowTest extends ApiTestCase
 
         $departments = collect($response->json('data'))->keyBy('id');
         $this->assertTrue((bool) $departments->get($this->department->id)['is_open']);
+    }
+
+    public function test_registration_number_is_global_and_shared_by_all_lab_tests_of_the_registration(): void
+    {
+        $this->actingAsRole('hospital_admin');
+
+        $this->postJson('/api/v1/reception/shifts/open', ['opening_balance' => 0])
+            ->assertCreated();
+        $this->postJson('/api/v1/reception/departments/'.$this->department->id.'/open')
+            ->assertCreated();
+
+        $first = $this->postJson('/api/v1/reception/visits', [
+            'name' => 'Registration One',
+            'phone' => '0511111111',
+            'gender' => 'male',
+            'age' => 30,
+            'address' => 'First address',
+            'department_id' => $this->department->id,
+        ])->assertCreated();
+
+        $second = $this->postJson('/api/v1/reception/visits', [
+            'name' => 'Registration Two',
+            'phone' => '0522222222',
+            'gender' => 'female',
+            'age' => 28,
+            'address' => 'Second address',
+            'department_id' => $this->department->id,
+        ])->assertCreated();
+
+        $this->assertSame(1, (int) $first->json('data.registration_number'));
+        $this->assertSame(2, (int) $second->json('data.registration_number'));
+
+        $cbc = LabTest::query()->where('code', 'CBC')->firstOrFail();
+        $bffm = LabTest::query()->where('code', 'BFFM')->firstOrFail();
+
+        $extra = $this->postJson('/api/v1/reception/visits/'.$first->json('data.id').'/items', [
+            'lab_test_ids' => [$cbc->id, $bffm->id],
+            'assign_only' => true,
+        ])->assertCreated();
+
+        foreach ($extra->json('data.items') as $item) {
+            $this->assertSame('1', (string) $item['reference_number']);
+        }
+
+        $labOrderIds = collect($extra->json('data.items'))->pluck('reference_id')->all();
+        $this->assertCount(2, $labOrderIds);
+        $this->assertSame(
+            [1, 1],
+            LabOrder::query()->whereIn('id', $labOrderIds)->orderBy('id')->pluck('registration_number')->map('intval')->all(),
+        );
     }
 
     private function assertJournalBalanced(int $visitId): void
