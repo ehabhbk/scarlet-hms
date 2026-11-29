@@ -24,6 +24,7 @@ class LabTestParameterController extends Controller
             'name_en' => ['nullable', 'string', 'max:255'],
             'unit' => ['nullable', 'string', 'max:30'],
             'reference_range' => ['nullable', 'string', 'max:80'],
+            'default_value' => ['nullable', 'string', 'max:80'],
             'sort_order' => ['nullable', 'integer'],
         ]);
 
@@ -40,6 +41,7 @@ class LabTestParameterController extends Controller
             'name_en' => ['nullable', 'string', 'max:255'],
             'unit' => ['nullable', 'string', 'max:30'],
             'reference_range' => ['nullable', 'string', 'max:80'],
+            'default_value' => ['nullable', 'string', 'max:80'],
             'sort_order' => ['nullable', 'integer'],
         ]);
         $parameter->update($data);

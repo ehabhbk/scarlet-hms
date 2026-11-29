@@ -10,7 +10,7 @@ class LabTest extends Model
 {
     protected $fillable = [
         'code', 'name_ar', 'name_en', 'category', 'unit',
-        'reference_range', 'price', 'is_active',
+        'reference_range', 'default_value', 'price', 'is_active',
     ];
 
     protected function casts(): array

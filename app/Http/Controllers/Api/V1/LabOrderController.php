@@ -99,7 +99,7 @@ class LabOrderController extends Controller
     {
         $orders = LabOrder::query()
             ->with([
-                'patient:id,mrn,first_name_ar,last_name_ar,first_name_en,last_name_en,national_id,gender,date_of_birth,phone,address,status,registration_branch_id,created_at',
+                'patient:id,mrn,first_name_ar,last_name_ar,first_name_en,last_name_en,national_id,gender,age,date_of_birth,phone,address,status,registration_branch_id,created_at',
                 'patient.registrationBranch:id,code,name_ar,name_en',
                 'doctor:id,name',
                 'branch:id,name_ar,name_en',
@@ -197,7 +197,7 @@ class LabOrderController extends Controller
     {
         $orders = LabOrder::query()
             ->with([
-                'patient:id,mrn,first_name_ar,last_name_ar,first_name_en,last_name_en,national_id,gender,date_of_birth,phone,address,status,registration_branch_id,created_at',
+                'patient:id,mrn,first_name_ar,last_name_ar,first_name_en,last_name_en,national_id,gender,age,date_of_birth,phone,address,status,registration_branch_id,created_at',
                 'patient.registrationBranch:id,code,name_ar,name_en',
                 'doctor:id,name',
                 'branch:id,name_ar,name_en',

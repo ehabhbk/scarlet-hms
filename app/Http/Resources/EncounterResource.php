@@ -16,6 +16,11 @@ class EncounterResource extends JsonResource
             'encounter_number' => $this->encounter_number,
             'patient_id' => $this->patient_id,
             'patient' => new PatientResource($this->whenLoaded('patient')),
+            'insurance' => $this->whenLoaded('patient', fn () => $this->patient?->insurances?->firstWhere('status', 'active') ? [
+                'provider' => $this->patient->insurances->firstWhere('status', 'active')->provider?->name,
+                'policy_number' => $this->patient->insurances->firstWhere('status', 'active')->policy_number,
+                'coverage_percent' => $this->patient->insurances->firstWhere('status', 'active')->provider?->coverage_percent,
+            ] : null),
             'branch_id' => $this->branch_id,
             'branch' => new BranchResource($this->whenLoaded('branch')),
             'department_id' => $this->department_id,

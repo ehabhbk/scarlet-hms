@@ -28,6 +28,7 @@ use App\Domains\Reception\Models\ReceptionShift;
 use App\Domains\Reception\Models\ReceptionVisit;
 use App\Domains\Reception\Models\ReceptionVisitItem;
 use App\Domains\Scheduling\Models\QueueTicket;
+use App\Domains\Scheduling\Services\QueueService;
 use App\Domains\Services\Models\Service;
 use App\Domains\Settings\Models\Setting;
 use App\Http\Controllers\Controller;
@@ -47,11 +48,12 @@ class ReceptionController extends Controller
         private readonly SequenceService $sequences,
         private readonly PatientService $patients,
         private readonly EncounterService $encounters,
+        private readonly QueueService $queues,
     ) {}
 
     public function index(Request $request): JsonResponse
     {
-        $query = ReceptionVisit::query();
+        $query = ReceptionVisit::query()->with('queueTicket:id,status,number,prefix,queue_date,branch_id,department_id');
 
         if ($request->filled('date')) {
             $query->whereDate('queue_date', $request->input('date'));
@@ -173,6 +175,33 @@ class ReceptionController extends Controller
         ]);
 
         return ApiResponse::success($this->shiftSummary($shift->fresh()), 'Reception shift closed.');
+    }
+
+    public function callQueueTicket(Request $request, ReceptionVisit $receptionVisit): JsonResponse
+    {
+        $user = $request->user();
+        abort_unless(
+            $user && ($user->hasPermission(Permissions::RECEPTION_MANAGE) || $user->hasPermission(Permissions::PAYMENTS_COLLECT) || $user->hasPermission('queues.manage')),
+            403,
+            'You cannot call patients for this department.'
+        );
+        abort_if($receptionVisit->branch_id !== $this->branchId($request), 404);
+
+        $ticket = $receptionVisit->queueTicket;
+        abort_if(! $ticket, 422, 'This patient does not have an active queue ticket.');
+        abort_if(
+            ! in_array($ticket->status, [QueueTicket::STATUS_WAITING, QueueTicket::STATUS_SKIPPED, QueueTicket::STATUS_NO_SHOW], true),
+            422,
+            'This patient has already been called.'
+        );
+
+        $ticket = $this->queues->call($ticket, $user);
+
+        return ApiResponse::success([
+            'id' => $ticket->id,
+            'display_number' => $ticket->displayNumber(),
+            'status' => $ticket->status,
+        ], 'Patient called to the waiting screen.');
     }
 
     /*
@@ -2084,14 +2113,17 @@ class ReceptionController extends Controller
             'parent_visit_id' => $visit->parent_visit_id,
             'shift_id' => $visit->reception_shift_id,
             'shift_number' => $visit->shift?->shift_number,
+            'queue_ticket_id' => $visit->queue_ticket_id,
             'queue_number' => $visit->queue_number,
             'queue_label' => $visit->queue_prefix.str_pad((string) $visit->queue_number, 3, '0', STR_PAD_LEFT),
+            'queue_status' => $visit->queueTicket?->status,
             'queue_date' => $visit->queue_date?->toDateString(),
             'patient' => [
                 'id' => $patient?->id,
                 'mrn' => $patient?->mrn,
                 'name_ar' => $patient?->full_name_ar,
                 'name_en' => $patient?->full_name_en,
+                'gender' => $patient?->gender,
                 'age' => $patient?->age,
                 'phone' => $patient?->phone,
                 'address' => $patient?->address,
@@ -2215,6 +2247,18 @@ class ReceptionController extends Controller
             'items',
         ])->orderBy('id')->get();
 
+        $paymentRows = Payment::query()
+            ->whereIn('invoice_id', $visits->pluck('invoice_id')->filter()->unique()->all())
+            ->whereIn('reference', $visits->pluck('receipt_number')->filter()->unique()->all())
+            ->with('collector:id,name,username')
+            ->orderBy('id')
+            ->get()
+            ->groupBy('invoice_id');
+        $paymentMethodMap = PaymentMethod::query()
+            ->whereIn('code', $paymentRows->flatten()->pluck('method')->filter()->unique()->all())
+            ->get()
+            ->keyBy('code');
+
         $byPaymentMethod = [];
         $byUser = [];
         $byDepartment = [];
@@ -2225,6 +2269,10 @@ class ReceptionController extends Controller
         $gross = 0;
         $discount = 0;
         $patientTotal = 0;
+        $collectedTotal = 0;
+        $outstandingTotal = 0;
+        $paidReceipts = 0;
+        $unpaidReceipts = 0;
         $insuranceTotal = 0;
 
         foreach ($visits as $visit) {
@@ -2235,37 +2283,70 @@ class ReceptionController extends Controller
 
             $patientAmount = round((float) $visit->patient_amount, 2);
             $insuranceAmount = round((float) $visit->insurance_company_amount, 2);
+            $visitPayments = ($visit->invoice_id ? $paymentRows->get($visit->invoice_id, collect()) : collect())
+                ->where('reference', $visit->receipt_number)
+                ->values();
+            $visitCollected = round((float) $visitPayments->sum(fn (Payment $payment) => (float) $payment->amount), 2);
+            $visitOutstanding = round(max(0, $patientAmount - $visitCollected), 2);
+
             $patientTotal += $patientAmount;
+            $collectedTotal += $visitCollected;
+            $outstandingTotal += $visitOutstanding;
             $insuranceTotal += $insuranceAmount;
-
-            $method = $visit->paymentMethod;
-            $methodKey = $method?->id ?: 'none';
-            if (! isset($byPaymentMethod[$methodKey])) {
-                $byPaymentMethod[$methodKey] = [
-                    'id' => $method?->id,
-                    'code' => $method?->code ?: 'none',
-                    'name_ar' => $method?->name_ar ?: 'بدون تحصيل',
-                    'name_en' => $method?->name_en ?: 'No collection',
-                    'amount' => 0,
-                    'count' => 0,
-                ];
+            if ($visitPayments->isNotEmpty()) {
+                $paidReceipts += 1;
             }
-            $byPaymentMethod[$methodKey]['amount'] += $patientAmount;
-            $byPaymentMethod[$methodKey]['count'] += 1;
-
-            $user = $visit->collector;
-            $userKey = $user?->id ?: 'none';
-            if (! isset($byUser[$userKey])) {
-                $byUser[$userKey] = [
-                    'id' => $user?->id,
-                    'name' => $user?->name ?: $user?->username ?: '—',
-                    'username' => $user?->username ?: '',
-                    'amount' => 0,
-                    'count' => 0,
-                ];
+            if ($visitOutstanding > 0.01) {
+                $unpaidReceipts += 1;
             }
-            $byUser[$userKey]['amount'] += $patientAmount;
-            $byUser[$userKey]['count'] += 1;
+
+            foreach ($visitPayments as $payment) {
+                $method = $paymentMethodMap->get($payment->method);
+                $methodKey = $method?->id ?: 'none';
+                if (! isset($byPaymentMethod[$methodKey])) {
+                    $byPaymentMethod[$methodKey] = [
+                        'id' => $method?->id,
+                        'code' => $method?->code ?: $payment->method ?: 'none',
+                        'name_ar' => $method?->name_ar ?: ($payment->method ?: 'بدون تحصيل'),
+                        'name_en' => $method?->name_en ?: ($payment->method ?: 'No collection'),
+                        'amount' => 0,
+                        'count' => 0,
+                    ];
+                }
+                $byPaymentMethod[$methodKey]['amount'] += (float) $payment->amount;
+                $byPaymentMethod[$methodKey]['count'] += 1;
+            }
+
+            if ($visitPayments->isEmpty() && $visitOutstanding > 0.01) {
+                if (! isset($byPaymentMethod['none'])) {
+                    $byPaymentMethod['none'] = [
+                        'id' => null,
+                        'code' => 'none',
+                        'name_ar' => 'بدون تحصيل',
+                        'name_en' => 'No collection',
+                        'amount' => 0,
+                        'count' => 0,
+                    ];
+                }
+                $byPaymentMethod['none']['amount'] += $visitOutstanding;
+                $byPaymentMethod['none']['count'] += 1;
+            }
+
+            if ($visitCollected > 0.01) {
+                $user = $visitPayments->first()?->collector;
+                $userKey = $user?->id ?: 'none';
+                if (! isset($byUser[$userKey])) {
+                    $byUser[$userKey] = [
+                        'id' => $user?->id,
+                        'name' => $user?->name ?: $user?->username ?: '—',
+                        'username' => $user?->username ?: '',
+                        'amount' => 0,
+                        'count' => 0,
+                    ];
+                }
+                $byUser[$userKey]['amount'] += $visitCollected;
+                $byUser[$userKey]['count'] += 1;
+            }
 
             $department = $visit->department;
             $departmentKey = $department?->id ?: 'none';
@@ -2362,10 +2443,13 @@ class ReceptionController extends Controller
                 'net' => round($gross - $discount, 2),
                 'patient_amount' => round($patientTotal, 2),
                 'insurance_amount' => round($insuranceTotal, 2),
-                'collected' => round($patientTotal, 2),
+                'collected' => round($collectedTotal, 2),
+                'outstanding' => round($outstandingTotal, 2),
                 'opening_balance' => (float) $shift->opening_balance,
-                'expected_cash' => round((float) $shift->opening_balance + $patientTotal, 2),
+                'expected_cash' => round((float) $shift->opening_balance + $collectedTotal, 2),
                 'receipts_count' => $visits->count(),
+                'paid_receipts_count' => $paidReceipts,
+                'unpaid_receipts_count' => $unpaidReceipts,
                 'by_payment_method' => array_values($byPaymentMethod),
                 'by_user' => array_values($byUser),
                 'by_department' => array_values($byDepartment),

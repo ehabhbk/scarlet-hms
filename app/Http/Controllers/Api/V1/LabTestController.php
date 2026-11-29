@@ -15,6 +15,7 @@ class LabTestController extends Controller
         $tests = LabTest::query()
             ->when($request->string('search')->toString(), fn ($q, $s) => $q->where('name_ar', 'like', '%'.$s.'%')->orWhere('name_en', 'like', '%'.$s.'%')->orWhere('code', 'like', '%'.$s.'%'))
             ->when($request->has('is_active'), fn ($q) => $q->where('is_active', $request->boolean('is_active')))
+            ->orderBy('name_en')
             ->orderBy('name_ar')
             ->paginate(min(max($request->integer('per_page', 25), 5), 100));
 
@@ -30,6 +31,7 @@ class LabTestController extends Controller
             'category' => ['nullable', 'string', 'max:60'],
             'unit' => ['nullable', 'string', 'max:30'],
             'reference_range' => ['nullable', 'string', 'max:80'],
+            'default_value' => ['nullable', 'string', 'max:80'],
             'price' => ['nullable', 'numeric', 'min:0'],
             'is_active' => ['nullable', 'boolean'],
         ]);
@@ -53,6 +55,7 @@ class LabTestController extends Controller
             'category' => ['nullable', 'string', 'max:60'],
             'unit' => ['nullable', 'string', 'max:30'],
             'reference_range' => ['nullable', 'string', 'max:80'],
+            'default_value' => ['nullable', 'string', 'max:80'],
             'price' => ['nullable', 'numeric', 'min:0'],
             'is_active' => ['nullable', 'boolean'],
         ]);

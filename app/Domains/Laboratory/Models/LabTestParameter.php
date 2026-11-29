@@ -9,7 +9,7 @@ use Illuminate\Database\Eloquent\Relations\HasMany;
 class LabTestParameter extends Model
 {
     protected $fillable = [
-        'lab_test_id', 'code', 'name_ar', 'name_en', 'unit', 'reference_range', 'sort_order',
+        'lab_test_id', 'code', 'name_ar', 'name_en', 'unit', 'reference_range', 'default_value', 'sort_order',
     ];
 
     public function test(): BelongsTo

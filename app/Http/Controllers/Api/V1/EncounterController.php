@@ -106,6 +106,7 @@ class EncounterController extends Controller
         $encounter->load([
             'patient.allergies',
             'patient.conditions',
+            'patient.insurances.provider:id,code,name,coverage_percent',
             'branch',
             'department',
             'doctor',

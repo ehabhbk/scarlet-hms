@@ -11,6 +11,7 @@ use App\Domains\Laboratory\Models\LabTest;
 use App\Domains\Radiology\Models\RadiologyStudy;
 use App\Domains\Reception\Models\ReceptionShift;
 use App\Domains\Reception\Models\ReceptionVisit;
+use App\Domains\Scheduling\Models\QueueTicket;
 use App\Domains\Services\Models\Service;
 use App\Domains\Settings\Models\Setting;
 use Database\Seeders\CatalogSeeder;
@@ -363,6 +364,88 @@ class ReceptionWorkflowTest extends ApiTestCase
             $this->assertCount(1, $after['payments']);
             $this->assertJournalBalanced($visitId);
         }
+    }
+
+    public function test_shift_totals_do_not_count_zero_due_or_collected_receipts_as_unpaid(): void
+    {
+        $admin = $this->actingAsRole('hospital_admin');
+
+        $this->postJson('/api/v1/reception/shifts/open')->assertCreated();
+        $this->postJson('/api/v1/reception/departments/'.$this->department->id.'/open')->assertCreated();
+        Sanctum::actingAs($admin, ['*']);
+
+        $cash = PaymentMethod::query()->where('code', 'cash')->firstOrFail();
+        $service = Service::query()->where('code', 'CONSULT')->firstOrFail();
+
+        $register = $this->postJson('/api/v1/reception/visits', [
+            'name' => 'Collection Count Patient',
+            'phone' => '0500000011',
+            'gender' => 'male',
+            'age' => 40,
+            'address' => 'Count address',
+            'department_id' => $this->department->id,
+        ])->assertCreated();
+        $registrationVisitId = (int) $register->json('data.id');
+
+        $assigned = $this->postJson('/api/v1/reception/visits/'.$registrationVisitId.'/items', [
+            'service_ids' => [$service->id],
+            'assign_only' => true,
+        ])->assertCreated();
+        $payableVisitId = (int) $assigned->json('data.id');
+        $patientAmount = round((float) $assigned->json('data.patient_amount'), 2);
+
+        $before = $this->getJson('/api/v1/reception/shifts/current')->assertOk()->json('data.totals');
+        $this->assertEquals(1, $before['unpaid_receipts_count']);
+        $this->assertEquals(0, $before['paid_receipts_count']);
+        $none = collect($before['by_payment_method'])->firstWhere('code', 'none');
+        $this->assertNotNull($none);
+        $this->assertEqualsWithDelta($patientAmount, (float) $none['amount'], 0.01);
+
+        $this->postJson('/api/v1/reception/visits/'.$payableVisitId.'/payments', [
+            'payments' => [
+                ['payment_method_id' => $cash->id, 'amount' => $patientAmount],
+            ],
+        ])->assertOk();
+
+        $after = $this->getJson('/api/v1/reception/shifts/current')->assertOk()->json('data.totals');
+        $this->assertEquals(0, $after['unpaid_receipts_count']);
+        $this->assertEquals(1, $after['paid_receipts_count']);
+        $this->assertEqualsWithDelta(0, (float) $after['outstanding'], 0.01);
+        $this->assertEqualsWithDelta($patientAmount, (float) $after['collected'], 0.01);
+        $this->assertNull(collect($after['by_payment_method'])->firstWhere('code', 'none'));
+    }
+
+    public function test_reception_can_call_a_patient_and_the_public_board_stays_anonymous(): void
+    {
+        $admin = $this->actingAsRole('hospital_admin');
+
+        $this->postJson('/api/v1/reception/shifts/open')->assertCreated();
+        $this->postJson('/api/v1/reception/departments/'.$this->department->id.'/open')->assertCreated();
+        Sanctum::actingAs($admin, ['*']);
+
+        $visitResponse = $this->postJson('/api/v1/reception/visits', [
+            'name' => 'Queue Call Patient',
+            'phone' => '0500000012',
+            'gender' => 'female',
+            'age' => 29,
+            'address' => 'Queue address',
+            'department_id' => $this->department->id,
+        ])->assertCreated();
+
+        $visitId = (int) $visitResponse->json('data.id');
+        $queueLabel = (string) $visitResponse->json('data.queue_label');
+        $ticket = ReceptionVisit::query()->findOrFail($visitId)->queueTicket;
+        $this->assertNotNull($ticket);
+        $this->assertEquals(QueueTicket::STATUS_WAITING, $ticket->status);
+
+        $this->postJson('/api/v1/reception/visits/'.$visitId.'/queue/call')->assertOk()
+            ->assertJsonPath('data.status', QueueTicket::STATUS_CALLED)
+            ->assertJsonPath('data.display_number', $queueLabel);
+
+        $board = $this->getJson('/api/v1/public/queues/'.$this->branch->id.'?department_id='.$this->department->id)
+            ->assertOk()
+            ->assertJsonPath('data.current.number', $queueLabel);
+        $this->assertStringNotContainsString('Queue Call Patient', json_encode($board->json()));
     }
 
     public function test_open_departments_are_listed_on_the_shift_date(): void
