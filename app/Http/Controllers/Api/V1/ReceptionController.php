@@ -434,6 +434,7 @@ class ReceptionController extends Controller
                 'queue_date' => $queueDate,
                 'branch_id' => $branchId,
                 'department_id' => $department->id,
+                'reception_shift_id' => $shift->id,
                 'patient_id' => $patient->id,
                 'number' => $queueNumber,
                 'prefix' => '',
@@ -1440,6 +1441,37 @@ class ReceptionController extends Controller
     private function registerPatient(array $data, $actor, int $branchId, ?InsuranceProvider $provider): Patient
     {
         [$firstName, $lastName] = $this->splitName((string) $data['name']);
+        $phone = trim((string) ($data['phone'] ?? ''));
+        $normalizedName = $this->normalizePatientName((string) $data['name']);
+
+        if ($phone !== '' && $normalizedName !== '') {
+            $phoneDigits = preg_replace('/\D+/', '', $phone) ?: '';
+            $existing = Patient::query()
+                ->where('phone', $phone)
+                ->when($phoneDigits !== '', fn ($query) => $query->orWhere('phone', 'like', '%'.$phoneDigits.'%'))
+                ->limit(200)
+                ->get()
+                ->first(function (Patient $patient) use ($normalizedName) {
+                    $fullName = trim(($patient->first_name_ar ?? '').' '.($patient->last_name_ar ?? ''));
+
+                    return $this->normalizePatientName($fullName) === $normalizedName;
+                });
+
+            if ($existing) {
+                $updates = [];
+                foreach (['age', 'address', 'gender'] as $field) {
+                    if (empty($existing->{$field}) && ! empty($data[$field])) {
+                        $updates[$field] = $data[$field];
+                    }
+                }
+                if ($updates) {
+                    $updates['updated_by'] = $actor->id;
+                    $existing->update($updates);
+                }
+
+                return $existing->fresh();
+            }
+        }
 
         return $this->patients->register([
             'first_name_ar' => $firstName,
@@ -1449,6 +1481,18 @@ class ReceptionController extends Controller
             'age' => (int) $data['age'],
             'address' => $data['address'],
         ], $actor, $branchId, true);
+    }
+
+    private function normalizePatientName(string $name): string
+    {
+        $name = str_replace(
+            ['أ', 'إ', 'آ', 'ى', 'ة'],
+            ['ا', 'ا', 'ا', 'ي', 'ه'],
+            mb_strtolower(trim($name), 'UTF-8'),
+        );
+        $name = preg_replace('/[\s\x{064B}-\x{065F}]+/u', '', $name) ?: '';
+
+        return $name;
     }
 
     /**

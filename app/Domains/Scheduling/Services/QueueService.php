@@ -5,6 +5,7 @@ namespace App\Domains\Scheduling\Services;
 use App\Domains\Encounters\Services\EncounterService;
 use App\Domains\Identity\Models\User;
 use App\Domains\Patients\Models\Patient;
+use App\Domains\Reception\Models\ReceptionShift;
 use App\Domains\Scheduling\Events\QueueAssigned;
 use App\Domains\Scheduling\Models\Appointment;
 use App\Domains\Scheduling\Models\QueueTicket;
@@ -322,14 +323,23 @@ class QueueService
      *
      * @return array<string, mixed>
      */
-    public function publicBoard(int $branchId, ?int $departmentId, ?string $date = null): array
+    public function publicBoard(int $branchId, ?int $departmentId, ?string $date = null, ?int $shiftId = null): array
     {
         $date = $date ?: today()->toDateString();
+        $shiftId ??= ReceptionShift::query()
+            ->where('branch_id', $branchId)
+            ->where('status', ReceptionShift::STATUS_OPEN)
+            ->latest('id')
+            ->value('id');
 
         $tickets = QueueTicket::query()
             ->with(['department:id,name_ar,name_en', 'doctor:id,name'])
             ->where('branch_id', $branchId)
             ->whereDate('queue_date', $date)
+            ->when($shiftId, fn ($q) => $q->where(function ($query) use ($shiftId) {
+                $query->where('reception_shift_id', $shiftId)
+                    ->orWhere('reception_shift_id', 0);
+            }))
             ->when($departmentId, fn ($q) => $q->where('department_id', $departmentId))
             ->whereIn('status', [
                 QueueTicket::STATUS_WAITING,

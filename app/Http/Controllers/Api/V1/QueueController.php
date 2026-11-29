@@ -40,7 +40,8 @@ class QueueController extends Controller
             $this->queueService->publicBoard(
                 $branch,
                 $request->integer('department_id') ?: null,
-                $request->string('date')->toString() ?: null
+                $request->string('date')->toString() ?: null,
+                $request->integer('shift_id') ?: null
             )
         );
     }

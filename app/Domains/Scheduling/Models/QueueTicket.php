@@ -7,6 +7,7 @@ use App\Domains\Identity\Models\Branch;
 use App\Domains\Identity\Models\Department;
 use App\Domains\Identity\Models\User;
 use App\Domains\Patients\Models\Patient;
+use App\Domains\Reception\Models\ReceptionShift;
 use App\Support\Audit\Auditable;
 use Database\Factories\QueueTicketFactory;
 use Illuminate\Database\Eloquent\Builder;
@@ -40,6 +41,7 @@ class QueueTicket extends Model
         'queue_date',
         'branch_id',
         'department_id',
+        'reception_shift_id',
         'doctor_id',
         'patient_id',
         'appointment_id',
@@ -63,6 +65,7 @@ class QueueTicket extends Model
             'started_at' => 'datetime',
             'completed_at' => 'datetime',
             'number' => 'integer',
+            'reception_shift_id' => 'integer',
         ];
     }
 
@@ -84,6 +87,11 @@ class QueueTicket extends Model
     public function doctor(): BelongsTo
     {
         return $this->belongsTo(User::class, 'doctor_id');
+    }
+
+    public function receptionShift(): BelongsTo
+    {
+        return $this->belongsTo(ReceptionShift::class);
     }
 
     public function appointment(): BelongsTo

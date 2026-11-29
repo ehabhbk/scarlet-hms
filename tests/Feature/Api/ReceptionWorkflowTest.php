@@ -9,6 +9,7 @@ use App\Domains\Identity\Models\Department;
 use App\Domains\Identity\Models\User;
 use App\Domains\Insurance\Models\InsuranceProvider;
 use App\Domains\Laboratory\Models\LabTest;
+use App\Domains\Patients\Models\Patient;
 use App\Domains\Radiology\Models\RadiologyStudy;
 use App\Domains\Reception\Models\ReceptionShift;
 use App\Domains\Reception\Models\ReceptionVisit;
@@ -449,6 +450,70 @@ class ReceptionWorkflowTest extends ApiTestCase
             ->assertJsonPath('data.current.status', QueueTicket::STATUS_CALLED);
         $this->assertNotNull($board->json('data.current.called_at'));
         $this->assertStringNotContainsString('Queue Call Patient', json_encode($board->json()));
+    }
+
+    public function test_reception_reuses_the_same_patient_file_number_for_same_name_and_phone(): void
+    {
+        $admin = $this->actingAsRole('hospital_admin');
+
+        $this->postJson('/api/v1/reception/shifts/open')->assertCreated();
+        $this->postJson('/api/v1/reception/departments/'.$this->department->id.'/open')->assertCreated();
+        Sanctum::actingAs($admin, ['*']);
+
+        $payload = [
+            'name' => 'File Number Patient',
+            'phone' => '0500000099',
+            'gender' => 'male',
+            'age' => 33,
+            'address' => 'File street',
+            'department_id' => $this->department->id,
+        ];
+
+        $first = $this->postJson('/api/v1/reception/visits', $payload)->assertCreated();
+        $second = $this->postJson('/api/v1/reception/visits', $payload)->assertCreated();
+
+        $this->assertSame((int) $first->json('data.patient.id'), (int) $second->json('data.patient.id'));
+        $this->assertSame($first->json('data.patient.mrn'), $second->json('data.patient.mrn'));
+        $this->assertSame(1, Patient::query()->where('phone', '0500000099')->count());
+    }
+
+    public function test_global_visit_search_lists_each_visit_across_shifts_separately(): void
+    {
+        $admin = $this->actingAsRole('hospital_admin');
+        $payload = [
+            'name' => 'Global Search Patient',
+            'phone' => '0500000088',
+            'gender' => 'female',
+            'age' => 27,
+            'address' => 'Search street',
+            'department_id' => $this->department->id,
+        ];
+
+        $this->postJson('/api/v1/reception/shifts/open')->assertCreated();
+        $this->postJson('/api/v1/reception/departments/'.$this->department->id.'/open')->assertCreated();
+        Sanctum::actingAs($admin, ['*']);
+        $first = $this->postJson('/api/v1/reception/visits', $payload)->assertCreated();
+
+        $firstShiftId = ReceptionShift::query()->latest('id')->value('id');
+        Sanctum::actingAs($admin, ['*']);
+        $this->postJson('/api/v1/reception/departments/'.$this->department->id.'/close')->assertOk();
+        $this->postJson('/api/v1/reception/shifts/'.$firstShiftId.'/close')->assertOk();
+
+        Sanctum::actingAs($admin, ['*']);
+        $this->postJson('/api/v1/reception/shifts/open')->assertCreated();
+        $this->postJson('/api/v1/reception/departments/'.$this->department->id.'/open')->assertCreated();
+        Sanctum::actingAs($admin, ['*']);
+        $second = $this->postJson('/api/v1/reception/visits', $payload)->assertCreated();
+
+        $results = $this->getJson('/api/v1/reception/visits?search=0500000088&per_page=100')
+            ->assertOk()
+            ->json('data');
+        $ids = collect($results)->pluck('id');
+
+        $this->assertTrue($ids->contains((int) $first->json('data.id')));
+        $this->assertTrue($ids->contains((int) $second->json('data.id')));
+        $this->assertSame((int) $first->json('data.patient.id'), (int) $second->json('data.patient.id'));
+        $this->assertSame($first->json('data.patient.mrn'), $second->json('data.patient.mrn'));
     }
 
     public function test_queue_numbers_restart_at_one_for_each_department_in_a_shift(): void
