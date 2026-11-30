@@ -220,7 +220,7 @@ class ReceptionController extends Controller
             ->where('branch_id', $branchId)
             ->whereDate('session_date', $date)
             ->where('status', ReceptionDepartmentSession::STATUS_OPEN)
-            ->with(['opener:id,name,username', 'doctor:id,name,username'])
+            ->with(['opener:id,name,username', 'doctor:id,name,username', 'nurse:id,name,username'])
             ->get()
             ->keyBy('department_id');
 
@@ -246,6 +246,8 @@ class ReceptionController extends Controller
                     'session_id' => $session?->id,
                     'doctor_id' => $session?->doctor_id,
                     'doctor_name' => $session?->doctor?->name ?: $session?->doctor?->username,
+                    'nurse_id' => $session?->nurse_id,
+                    'nurse_name' => $session?->nurse?->name ?: $session?->nurse?->username,
                     'opened_by_name' => $session?->opener?->name ?: $session?->opener?->username,
                     'opened_at' => $session?->opened_at?->toIso8601String(),
                 ];
@@ -262,6 +264,7 @@ class ReceptionController extends Controller
 
         $data = $request->validate([
             'doctor_id' => ['nullable', 'integer', Rule::exists('users', 'id')->where('is_active', true)],
+            'nurse_id' => ['nullable', 'integer', Rule::exists('users', 'id')->where('is_active', true)],
         ]);
 
         $shift = $this->currentOpenShift($branchId);
@@ -288,6 +291,7 @@ class ReceptionController extends Controller
             'opened_by' => $request->user()->id,
             'opened_at' => now(),
             'doctor_id' => ! empty($data['doctor_id']) ? (int) $data['doctor_id'] : null,
+            'nurse_id' => ! empty($data['nurse_id']) ? (int) $data['nurse_id'] : null,
             'status' => ReceptionDepartmentSession::STATUS_OPEN,
         ]);
 
@@ -306,15 +310,21 @@ class ReceptionController extends Controller
 
         $data = $request->validate([
             'doctor_id' => ['nullable', 'integer', Rule::exists('users', 'id')->where('is_active', true)],
+            'nurse_id' => ['nullable', 'integer', Rule::exists('users', 'id')->where('is_active', true)],
         ]);
 
         $session->update([
-            'doctor_id' => ! empty($data['doctor_id']) ? (int) $data['doctor_id'] : null,
+            'doctor_id' => array_key_exists('doctor_id', $data)
+                ? (! empty($data['doctor_id']) ? (int) $data['doctor_id'] : null)
+                : $session->doctor_id,
+            'nurse_id' => array_key_exists('nurse_id', $data)
+                ? (! empty($data['nurse_id']) ? (int) $data['nurse_id'] : null)
+                : $session->nurse_id,
         ]);
 
         return ApiResponse::success(
-            $session->fresh(['department:id,name_ar,name_en', 'opener:id,name,username', 'doctor:id,name,username']),
-            'Default doctor updated.'
+            $session->fresh(['department:id,name_ar,name_en', 'opener:id,name,username', 'doctor:id,name,username', 'nurse:id,name,username']),
+            'Default staff updated.'
         );
     }
 
@@ -572,6 +582,9 @@ class ReceptionController extends Controller
                 if (! empty($data['nurse_id']) && ! in_array((int) $data['nurse_id'], $nurseIds, true)) {
                     $nurseIds[] = (int) $data['nurse_id'];
                 }
+                if ($nurseIds === [] && $session->nurse_id) {
+                    $nurseIds[] = (int) $session->nurse_id;
+                }
                 $nurseId = $nurseIds[0] ?? null;
                 $encounter = $this->createServiceEncounter($visit, $doctorId, $nurseId, $actor, $service->name_ar);
 
@@ -638,6 +651,11 @@ class ReceptionController extends Controller
             'payments.*.payment_method_id' => ['required_with:payments', 'integer', Rule::exists('payment_methods', 'id')->where('is_active', true)],
             'payments.*.amount' => ['required_with:payments', 'numeric', 'min:0'],
             'assign_only' => ['nullable', 'boolean'],
+            'quantities' => ['nullable', 'array'],
+            'quantities.*.type' => ['required_with:quantities', Rule::in([ReceptionVisitItem::TYPE_SERVICE, ReceptionVisitItem::TYPE_LAB, ReceptionVisitItem::TYPE_RADIOLOGY])],
+            'quantities.*.id' => ['required_with:quantities', 'integer'],
+            'quantities.*.quantity' => ['required_with:quantities', 'integer', 'min:1'],
+            'quantities.*.price' => ['nullable', 'numeric', 'min:0'],
             'insurance_provider_id' => ['nullable', 'integer', Rule::exists('insurance_providers', 'id')->where('is_active', true)],
             'discounts' => ['nullable', 'array'],
             'discounts.*.type' => ['required_with:discounts', Rule::in([ReceptionVisitItem::TYPE_SERVICE, ReceptionVisitItem::TYPE_LAB, ReceptionVisitItem::TYPE_RADIOLOGY])],
@@ -718,26 +736,38 @@ class ReceptionController extends Controller
         $gross = 0;
         $discountTotal = 0;
 
+        $quantityOverrides = [];
+        foreach ($data['quantities'] ?? [] as $quantityRow) {
+            $quantityOverrides[($quantityRow['type'] ?? ReceptionVisitItem::TYPE_SERVICE).':'.(int) $quantityRow['id']] = $quantityRow;
+        }
+
         foreach ($serviceIds as $id) {
             $service = $services->get($id);
             if (! $service) {
                 continue;
             }
             $account = $this->revenueAccountForService($service);
+            $override = $quantityOverrides[ReceptionVisitItem::TYPE_SERVICE.':'.$id] ?? null;
+            $quantity = max(1, (int) ($override['quantity'] ?? 1));
+            $unitPrice = round((float) $service->price, 2);
+            if ($service->is_price_variable && isset($override['price'])) {
+                $unitPrice = round((float) $override['price'], 2);
+            }
             $line = [
                 'type' => ReceptionVisitItem::TYPE_SERVICE,
                 'reference_id' => $service->id,
                 'code' => $service->code,
                 'name_ar' => $service->name_ar,
                 'name_en' => $service->name_en,
-                'price' => round((float) $service->price, 2),
+                'price' => round($unitPrice * $quantity, 2),
+                'quantity' => $quantity,
                 'reference_number' => null,
                 'lab_test_id' => null,
                 'study_id' => null,
                 'revenue_account_id' => $account->id,
                 'doctor_id' => $assignments[$id]['doctor_id'] ?? $session->doctor_id,
-                'nurse_id' => $assignments[$id]['nurse_id'] ?? null,
-                'nurse_ids' => $assignments[$id]['nurse_ids'] ?? [],
+                'nurse_id' => $assignments[$id]['nurse_id'] ?? $session->nurse_id,
+                'nurse_ids' => $assignments[$id]['nurse_ids'] ?? ($session->nurse_id ? [$session->nurse_id] : []),
             ];
             $line = $this->applyDiscount($line, $discounts, $actor->id);
             $gross += $line['price'];
@@ -993,7 +1023,7 @@ class ReceptionController extends Controller
                     'discount_amount' => $line['discount_amount'],
                     'net_price' => $line['net_price'],
                     'discounted_by' => $line['discounted_by'],
-                    'quantity' => 1,
+                    'quantity' => $line['quantity'] ?? 1,
                     'reference_number' => $line['reference_number'],
                     'revenue_account_id' => $line['revenue_account_id'],
                     'doctor_id' => $line['doctor_id'] ?? null,
@@ -2379,7 +2409,7 @@ class ReceptionController extends Controller
 
         $openDepartments = $shift->departmentSessions()
             ->where('status', ReceptionDepartmentSession::STATUS_OPEN)
-            ->with('department:id,name_ar,name_en', 'opener:id,name,username', 'doctor:id,name,username')
+            ->with('department:id,name_ar,name_en', 'opener:id,name,username', 'doctor:id,name,username', 'nurse:id,name,username')
             ->orderBy('id')
             ->get();
 
@@ -2441,7 +2471,10 @@ class ReceptionController extends Controller
             $visitPayments = ($visit->invoice_id ? $paymentRows->get($visit->invoice_id, collect()) : collect())
                 ->where('reference', $visit->receipt_number)
                 ->values();
-            $visitCollected = round((float) $visitPayments->sum(fn (Payment $payment) => (float) $payment->amount), 2);
+            $visitCollected = round((float) Payment::query()
+                ->where('reference', $visit->receipt_number)
+                ->when($visit->invoice_id, fn ($query) => $query->where('invoice_id', $visit->invoice_id))
+                ->sum('amount'), 2);
             $visitOutstanding = round(max(0, $patientAmount - $visitCollected), 2);
 
             $patientTotal += $patientAmount;
@@ -2614,6 +2647,8 @@ class ReceptionController extends Controller
                 'name_en' => $session->department?->name_en,
                 'doctor_id' => $session->doctor_id,
                 'doctor_name' => $session->doctor?->name ?: $session->doctor?->username,
+                'nurse_id' => $session->nurse_id,
+                'nurse_name' => $session->nurse?->name ?: $session->nurse?->username,
                 'opened_by_name' => $session->opener?->name ?: $session->opener?->username,
                 'opened_at' => $session->opened_at?->toIso8601String(),
             ])->values()->all(),

@@ -19,6 +19,7 @@ class ReceptionDepartmentSession extends Model
         'branch_id',
         'department_id',
         'doctor_id',
+        'nurse_id',
         'session_date',
         'opened_by',
         'opened_at',
@@ -59,6 +60,11 @@ class ReceptionDepartmentSession extends Model
     public function doctor(): BelongsTo
     {
         return $this->belongsTo(User::class, 'doctor_id');
+    }
+
+    public function nurse(): BelongsTo
+    {
+        return $this->belongsTo(User::class, 'nurse_id');
     }
 
     public function closer(): BelongsTo
