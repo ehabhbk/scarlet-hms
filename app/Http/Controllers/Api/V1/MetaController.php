@@ -40,11 +40,18 @@ class MetaController extends Controller
             ->get();
 
         $doctors = User::query()
-            ->with(['branch:id,name_ar,name_en', 'department:id,name_ar,name_en'])
+            ->with([
+                'branch:id,name_ar,name_en',
+                'department:id,name_ar,name_en',
+                'salaryAccount:id,code,name_ar,name_en',
+            ])
             ->where('is_active', true)
             ->whereHas('roles', fn ($query) => $query->whereIn('name', ['doctor', 'medical_director', 'nurse']))
             ->orderBy('name')
-            ->get(['id', 'name', 'username', 'branch_id', 'department_id', 'job_title']);
+            ->get([
+                'id', 'name', 'username', 'branch_id', 'department_id', 'job_title',
+                'staff_type', 'specialty', 'salary_mode', 'salary_account_id',
+            ]);
 
         $roles = Role::query()->withCount('permissions')->orderBy('name_en')->get();
 
@@ -62,6 +69,11 @@ class MetaController extends Controller
                 'id' => $doctor->id,
                 'name' => $doctor->name,
                 'job_title' => $doctor->job_title,
+                'staff_type' => $doctor->staff_type,
+                'specialty' => $doctor->specialty,
+                'salary_mode' => $doctor->salary_mode,
+                'salary_account_id' => $doctor->salary_account_id,
+                'salary_account' => $doctor->salaryAccount?->only(['id', 'code', 'name_ar', 'name_en']),
                 'branch_id' => $doctor->branch_id,
                 'department_id' => $doctor->department_id,
                 'branch' => $doctor->branch?->only(['id', 'name_ar', 'name_en']),

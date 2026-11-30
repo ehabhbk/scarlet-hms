@@ -2,6 +2,7 @@
 
 namespace App\Domains\Identity\Models;
 
+use App\Domains\Accounting\Models\Account;
 use Database\Factories\UserFactory;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
@@ -29,6 +30,10 @@ class User extends Authenticatable
         'branch_id',
         'department_id',
         'job_title',
+        'staff_type',
+        'specialty',
+        'salary_mode',
+        'salary_account_id',
         'avatar_path',
         'is_active',
         'two_factor_enabled',
@@ -71,6 +76,11 @@ class User extends Authenticatable
     public function department(): BelongsTo
     {
         return $this->belongsTo(Department::class);
+    }
+
+    public function salaryAccount(): BelongsTo
+    {
+        return $this->belongsTo(Account::class, 'salary_account_id');
     }
 
     public function appointments(): HasMany

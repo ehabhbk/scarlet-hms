@@ -26,6 +26,10 @@ class UserService
                 'branch_id' => $data['branch_id'] ?? null,
                 'department_id' => $data['department_id'] ?? null,
                 'job_title' => $data['job_title'] ?? null,
+                'staff_type' => $data['staff_type'] ?? null,
+                'specialty' => $data['specialty'] ?? null,
+                'salary_mode' => $data['salary_mode'] ?? 'none',
+                'salary_account_id' => $data['salary_account_id'] ?? null,
                 'is_active' => $data['is_active'] ?? true,
             ]);
 
@@ -52,7 +56,8 @@ class UserService
         return DB::transaction(function () use ($user, $data) {
             $user->update(collect($data)->only([
                 'name', 'username', 'email', 'phone', 'locale', 'theme',
-                'branch_id', 'department_id', 'job_title', 'is_active',
+                'branch_id', 'department_id', 'job_title', 'staff_type',
+                'specialty', 'salary_mode', 'salary_account_id', 'is_active',
             ])->all());
 
             if (isset($data['roles'])) {

@@ -9,6 +9,7 @@ use App\Http\Controllers\Api\V1\AuthController;
 use App\Http\Controllers\Api\V1\ClinicalDeviceController;
 use App\Http\Controllers\Api\V1\DeviceIngestController;
 use App\Http\Controllers\Api\V1\DashboardController;
+use App\Http\Controllers\Api\V1\DepartmentController;
 use App\Http\Controllers\Api\V1\AdmissionController;
 use App\Http\Controllers\Api\V1\BedController;
 use App\Http\Controllers\Api\V1\EmployeeController;
@@ -805,6 +806,27 @@ Route::prefix('v1')->group(function () {
         Route::get('reports/commissions', [ReportController::class, 'commissions'])
             ->middleware('permission:reports.view')
             ->name('api.reports.commissions');
+
+        /*
+        |--------------------------------------------------------------------------
+        | Departments
+        |--------------------------------------------------------------------------
+        */
+        Route::get('departments', [DepartmentController::class, 'index'])
+            ->middleware('permission:settings.manage|reception.view|users.manage')
+            ->name('api.departments.index');
+        Route::post('departments', [DepartmentController::class, 'store'])
+            ->middleware('permission:settings.manage')
+            ->name('api.departments.store');
+        Route::get('departments/{department}', [DepartmentController::class, 'show'])
+            ->middleware('permission:settings.manage')
+            ->name('api.departments.show');
+        Route::match(['put', 'patch'], 'departments/{department}', [DepartmentController::class, 'update'])
+            ->middleware('permission:settings.manage')
+            ->name('api.departments.update');
+        Route::delete('departments/{department}', [DepartmentController::class, 'destroy'])
+            ->middleware('permission:settings.manage')
+            ->name('api.departments.destroy');
 
         /*
         |--------------------------------------------------------------------------

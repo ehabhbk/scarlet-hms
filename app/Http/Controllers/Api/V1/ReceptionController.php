@@ -325,6 +325,7 @@ class ReceptionController extends Controller
             ->with([
                 'roles:id,name,name_ar,name_en',
                 'department:id,name_ar,name_en',
+                'salaryAccount:id,code,name_ar,name_en',
             ])
             ->orderBy('name')
             ->get()
@@ -333,6 +334,11 @@ class ReceptionController extends Controller
                 'name' => $user->name,
                 'username' => $user->username,
                 'job_title' => $user->job_title,
+                'staff_type' => $user->staff_type,
+                'specialty' => $user->specialty,
+                'salary_mode' => $user->salary_mode,
+                'salary_account_id' => $user->salary_account_id,
+                'salary_account' => $user->salaryAccount?->only(['id', 'code', 'name_ar', 'name_en']),
                 'department_id' => $user->department_id,
                 'department' => $user->department ? [
                     'id' => $user->department->id,
@@ -2474,14 +2480,29 @@ class ReceptionController extends Controller
             }
         }
 
-        $staffNames = $staffTotals !== []
-            ? User::query()->whereIn('id', array_keys($staffTotals))->pluck('name', 'id')
+        $staffUsers = $staffTotals !== []
+            ? User::query()
+                ->with('salaryAccount:id,code,name_ar,name_en')
+                ->whereIn('id', array_keys($staffTotals))
+                ->get(['id', 'name', 'staff_type', 'specialty', 'salary_mode', 'salary_account_id'])
+                ->keyBy('id')
             : collect();
         foreach ($staffTotals as $staffId => $entry) {
+            $staffUser = $staffUsers->get($staffId);
             $byStaff[] = [
                 'id' => (int) $staffId,
-                'name' => $staffNames->get($staffId) ?: '—',
+                'name' => $staffUser?->name ?: '—',
                 'role' => $entry['role'],
+                'staff_type' => $staffUser?->staff_type,
+                'specialty' => $staffUser?->specialty,
+                'salary_mode' => $staffUser?->salary_mode,
+                'salary_account_id' => $staffUser?->salary_account_id,
+                'salary_account' => $staffUser?->salaryAccount ? [
+                    'id' => $staffUser->salaryAccount->id,
+                    'code' => $staffUser->salaryAccount->code,
+                    'name_ar' => $staffUser->salaryAccount->name_ar,
+                    'name_en' => $staffUser->salaryAccount->name_en,
+                ] : null,
                 'amount' => round((float) $entry['amount'], 2),
                 'count' => (int) $entry['count'],
             ];
