@@ -29,7 +29,7 @@ class DevicePollerService
     }
 
     /**
-     * @param  array<string, string|int|null>  $context  order_number, study_code, patient_mrn for per-order queries
+     * @param  array<string, string|int|null>  $context  registration_number, order_number, study_code, patient_mrn for per-order queries
      * @return array{ok: bool, frames: int, imported: int, error: ?string, protocol: ?string, query_sent: ?string}
      */
     public function poll(Model $device, string $type, array $context = []): array
@@ -69,10 +69,7 @@ class DevicePollerService
         stream_set_blocking($socket, false);
 
         try {
-            $query = $this->applyContext(
-                $this->decodeQuery($device->poll_query ?? null, $device->poll_query_encoding ?? 'literal'),
-                $context,
-            );
+            $query = $this->resolveQuery($device, $context);
             $outcome['query_sent'] = $query !== '' ? $query : null;
             if ($query !== '') {
                 @fwrite($socket, $query);
@@ -115,7 +112,11 @@ class DevicePollerService
                 $this->processFrame($buffer, $device, $type, $outcome);
             }
 
-            $outcome['ok'] = true;
+            if ($outcome['frames'] === 0) {
+                $outcome['error'] = 'لم يرسل الجهاز أي رد خلال فترة الانتظار.';
+            } else {
+                $outcome['ok'] = true;
+            }
         } catch (Throwable $exception) {
             $outcome['error'] = $exception->getMessage();
         } finally {
@@ -125,6 +126,50 @@ class DevicePollerService
         $this->record($device, $type, $outcome);
 
         return $outcome;
+    }
+
+    /**
+     * Use the device's configured query when present. For pull-capable devices
+     * with no custom command, fall back to a protocol-aware generic query that
+     * carries the sample identifiers supplied by the caller.
+     *
+     * @param  array<string, string|int|null>  $context
+     */
+    private function resolveQuery(Model $device, array $context): string
+    {
+        $configured = $this->decodeQuery($device->poll_query ?? null, $device->poll_query_encoding ?? 'literal');
+        if ($configured !== '') {
+            return $this->applyContext($configured, $context);
+        }
+
+        $direction = strtolower((string) ($device->direction ?? ''));
+        if (! in_array($direction, ['pull', 'bidirectional'], true) && ! $device->poll_enabled) {
+            return '';
+        }
+
+        $protocol = strtoupper((string) ($device->protocol ?? ''));
+        $reference = $context['registration_number'] ?? $context['order_number'] ?? $context['patient_mrn'] ?? null;
+        $reference = $reference === null
+            ? ''
+            : (preg_replace('/[^A-Za-z0-9_.-]/', '', (string) $reference) ?: '');
+
+        if (str_contains($protocol, 'ASTM')) {
+            // ENQ asks an ASTM analyzer to transmit pending results.
+            return "\x05";
+        }
+
+        if (str_contains($protocol, 'HL7') || str_contains($protocol, 'LIS')) {
+            $stamp = now()->format('YmdHis');
+            $query = 'MSH|^~\\&|LIS|SCARLET|ANALYZER|LAB|'.$stamp.'||QRY^A19|'.$stamp.'|P|2.5'."\r"
+                . 'QRD|'.$stamp.'|R|I|'.$stamp.'|||||RES^RESULTS'."\r";
+            if ($reference !== '') {
+                $query .= 'QRF|'.$stamp.'|'.$reference."\r";
+            }
+
+            return $query;
+        }
+
+        return '';
     }
 
     private function processFrame(string $frame, Model $device, string $type, array &$outcome): void
@@ -165,17 +210,19 @@ class DevicePollerService
         }
 
         $values = [
-            'order' => $context['order_number'] ?? $context['order'] ?? null,
+            'order' => $context['registration_number'] ?? $context['order_number'] ?? $context['order'] ?? null,
             'order_number' => $context['order_number'] ?? $context['order'] ?? null,
+            'registration_number' => $context['registration_number'] ?? $context['sample_number'] ?? $context['order_number'] ?? null,
+            'sample_number' => $context['registration_number'] ?? $context['sample_number'] ?? $context['order_number'] ?? null,
             'study' => $context['study_code'] ?? $context['study'] ?? null,
             'study_code' => $context['study_code'] ?? $context['study'] ?? null,
             'mrn' => $context['patient_mrn'] ?? $context['mrn'] ?? null,
             'patient_mrn' => $context['patient_mrn'] ?? $context['mrn'] ?? null,
-            'accession' => $context['order_number'] ?? $context['accession'] ?? null,
+            'accession' => $context['registration_number'] ?? $context['order_number'] ?? $context['accession'] ?? null,
         ];
 
         return preg_replace_callback(
-            '/\{\{?\s*(order_number|order|study_code|study|patient_mrn|mrn|accession)\s*\}?\}/i',
+            '/\{\{?\s*(registration_number|sample_number|order_number|order|study_code|study|patient_mrn|mrn|accession)\s*\}?\}/i',
             static function (array $matches) use ($values): string {
                 $value = $values[strtolower($matches[1])] ?? null;
                 // Vendor queries are line/field based; never let an order number

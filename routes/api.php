@@ -222,6 +222,9 @@ Route::prefix('v1')->group(function () {
         Route::post('reception/departments/{department}/close', [ReceptionController::class, 'closeDepartment'])
             ->middleware('permission:reception.manage|payments.collect')
             ->name('api.reception.departments.close');
+        Route::patch('reception/departments/{department}/default-doctor', [ReceptionController::class, 'updateDepartmentDoctor'])
+            ->middleware('permission:reception.manage|payments.collect')
+            ->name('api.reception.departments.default-doctor');
 
         Route::get('reception/staff', [ReceptionController::class, 'staff'])
             ->middleware('permission:reception.view|reception.manage|payments.collect')
@@ -898,6 +901,9 @@ Route::prefix('v1')->group(function () {
         Route::get('lab-orders/{order}/device-values', [LabDeviceMessageController::class, 'orderValues'])
             ->middleware('permission:laboratory.view')
             ->name('api.lab-orders.device-values');
+        Route::post('lab-orders/{order}/fetch-devices', [LabOrderController::class, 'fetchDevices'])
+            ->middleware('permission:laboratory.manage|settings.manage')
+            ->name('api.lab-orders.fetch-devices');
         Route::post('lab-device-messages', [LabDeviceMessageController::class, 'store'])
             ->middleware('permission:laboratory.manage|settings.manage')
             ->name('api.lab-device-messages.store');

@@ -316,6 +316,81 @@ class ReceptionWorkflowTest extends ApiTestCase
         $this->assertTrue($staff->contains(fn (array $entry) => $entry['id'] === $this->nurse->id && $entry['role'] === 'nurse'));
     }
 
+    public function test_service_entitlements_use_normal_and_insured_rules(): void
+    {
+        $this->actingAsRole('hospital_admin');
+
+        $created = $this->postJson('/api/v1/services', [
+            'code' => 'DUE-SVC',
+            'name_ar' => 'خدمة الاستحقاق',
+            'name_en' => 'Due Service',
+            'price' => 200,
+            'entitlements' => [
+                [
+                    'staff_type' => 'doctor',
+                    'due_mode' => 'fixed',
+                    'due_value' => 40,
+                    'insured_due_mode' => 'percent',
+                    'insured_due_value' => 25,
+                ],
+                [
+                    'staff_type' => 'nurse',
+                    'due_mode' => 'percent',
+                    'due_value' => 50,
+                    'insured_due_mode' => 'fixed',
+                    'insured_due_value' => 30,
+                ],
+            ],
+        ])->assertCreated();
+
+        $serviceId = (int) $created->json('data.id');
+        $this->assertEquals('doctor', $created->json('data.entitlements.0.staff_type'));
+        $this->assertEquals('fixed', $created->json('data.entitlements.0.due_mode'));
+        $this->assertEquals(30, (float) $created->json('data.entitlements.1.insured_due_value'));
+
+        $cash = PaymentMethod::query()->where('code', 'cash')->firstOrFail();
+
+        $this->postJson('/api/v1/reception/shifts/open', ['opening_balance' => 0])->assertCreated();
+        $this->postJson('/api/v1/reception/departments/'.$this->department->id.'/open')->assertCreated();
+
+        $visitData = [
+            'gender' => 'male',
+            'age' => 30,
+            'address' => 'Due test',
+            'department_id' => $this->department->id,
+            'service_id' => $serviceId,
+            'doctor_id' => $this->doctor->id,
+            'nurse_id' => $this->nurse->id,
+            'payment_method_id' => $cash->id,
+        ];
+
+        $this->postJson('/api/v1/reception/visits', $visitData + [
+            'name' => 'Insured Due Patient',
+            'phone' => '0500000301',
+            'insurance_provider_id' => $this->provider->id,
+        ])->assertCreated();
+
+        $this->postJson('/api/v1/reception/visits', $visitData + [
+            'name' => 'Cash Due Patient',
+            'phone' => '0500000302',
+        ])->assertCreated();
+
+        $summary = $this->getJson('/api/v1/reception/shifts/current')->assertOk();
+        $staff = collect($summary->json('data.totals.by_staff'));
+
+        $doctor = $staff->firstWhere('id', $this->doctor->id);
+        $nurse = $staff->firstWhere('id', $this->nurse->id);
+
+        $this->assertNotNull($doctor);
+        $this->assertNotNull($nurse);
+        $this->assertEquals(2, $doctor['count']);
+        $this->assertEquals(2, $nurse['count']);
+        // Insured: 25% of 200 = 50; cash: fixed 40.
+        $this->assertEqualsWithDelta(90, (float) $doctor['amount'], 0.01);
+        // Insured: fixed 30; cash: 50% of 200 = 100.
+        $this->assertEqualsWithDelta(130, (float) $nurse['amount'], 0.01);
+    }
+
     public function test_all_assigned_receipts_can_be_paid_together(): void
     {
         $admin = $this->actingAsRole('hospital_admin');

@@ -220,7 +220,7 @@ class ReceptionController extends Controller
             ->where('branch_id', $branchId)
             ->whereDate('session_date', $date)
             ->where('status', ReceptionDepartmentSession::STATUS_OPEN)
-            ->with('opener:id,name,username')
+            ->with(['opener:id,name,username', 'doctor:id,name,username'])
             ->get()
             ->keyBy('department_id');
 
@@ -244,6 +244,8 @@ class ReceptionController extends Controller
                     'is_active' => true,
                     'is_open' => (bool) $session,
                     'session_id' => $session?->id,
+                    'doctor_id' => $session?->doctor_id,
+                    'doctor_name' => $session?->doctor?->name ?: $session?->doctor?->username,
                     'opened_by_name' => $session?->opener?->name ?: $session?->opener?->username,
                     'opened_at' => $session?->opened_at?->toIso8601String(),
                 ];
@@ -257,6 +259,10 @@ class ReceptionController extends Controller
         $branchId = $this->branchId($request);
         abort_if($department->branch_id && $department->branch_id !== $branchId, 404);
         abort_unless($department->is_active, 422, 'This department is not active.');
+
+        $data = $request->validate([
+            'doctor_id' => ['nullable', 'integer', Rule::exists('users', 'id')->where('is_active', true)],
+        ]);
 
         $shift = $this->currentOpenShift($branchId);
         abort_if(! $shift, 422, 'Open a reception shift before opening a department.');
@@ -281,10 +287,35 @@ class ReceptionController extends Controller
             'session_date' => $sessionDate,
             'opened_by' => $request->user()->id,
             'opened_at' => now(),
+            'doctor_id' => ! empty($data['doctor_id']) ? (int) $data['doctor_id'] : null,
             'status' => ReceptionDepartmentSession::STATUS_OPEN,
         ]);
 
         return ApiResponse::created($session->load(['department:id,name_ar,name_en', 'opener:id,name,username']), 'Department opened.');
+    }
+
+    public function updateDepartmentDoctor(Request $request, Department $department): JsonResponse
+    {
+        $branchId = $this->branchId($request);
+        abort_if($department->branch_id && $department->branch_id !== $branchId, 404);
+
+        $shift = $this->currentOpenShift($branchId);
+        abort_if(! $shift, 422, 'Open a reception shift before updating a department.');
+
+        $session = $this->requireOpenDepartmentSession($branchId, (int) $department->id, $shift);
+
+        $data = $request->validate([
+            'doctor_id' => ['nullable', 'integer', Rule::exists('users', 'id')->where('is_active', true)],
+        ]);
+
+        $session->update([
+            'doctor_id' => ! empty($data['doctor_id']) ? (int) $data['doctor_id'] : null,
+        ]);
+
+        return ApiResponse::success(
+            $session->fresh(['department:id,name_ar,name_en', 'opener:id,name,username', 'doctor:id,name,username']),
+            'Default doctor updated.'
+        );
     }
 
     public function closeDepartment(Request $request, Department $department): JsonResponse
@@ -345,6 +376,7 @@ class ReceptionController extends Controller
                     'name_ar' => $user->department->name_ar,
                     'name_en' => $user->department->name_en,
                 ] : null,
+                'is_online' => $user->tokens()->where('last_used_at', '>=', now()->subMinutes(5))->exists(),
                 'roles' => $user->roles->map(fn ($role) => [
                     'id' => $role->id,
                     'name' => $role->name,
@@ -535,7 +567,7 @@ class ReceptionController extends Controller
             ]);
 
             if ($gross > 0 && $revenueAccount) {
-                $doctorId = ! empty($data['doctor_id']) ? (int) $data['doctor_id'] : null;
+                $doctorId = ! empty($data['doctor_id']) ? (int) $data['doctor_id'] : ($session->doctor_id ?: null);
                 $nurseIds = array_values(array_unique(array_map('intval', $data['nurse_ids'] ?? [])));
                 if (! empty($data['nurse_id']) && ! in_array((int) $data['nurse_id'], $nurseIds, true)) {
                     $nurseIds[] = (int) $data['nurse_id'];
@@ -703,7 +735,7 @@ class ReceptionController extends Controller
                 'lab_test_id' => null,
                 'study_id' => null,
                 'revenue_account_id' => $account->id,
-                'doctor_id' => $assignments[$id]['doctor_id'] ?? null,
+                'doctor_id' => $assignments[$id]['doctor_id'] ?? $session->doctor_id,
                 'nurse_id' => $assignments[$id]['nurse_id'] ?? null,
                 'nurse_ids' => $assignments[$id]['nurse_ids'] ?? [],
             ];
@@ -2295,6 +2327,51 @@ class ReceptionController extends Controller
         ];
     }
 
+    /**
+     * @return array{doctor: float, nurse: float}
+     */
+    private function serviceEntitlements(Service $service, float $net, bool $insured): array
+    {
+        $rules = $service->relationLoaded('entitlements')
+            ? $service->entitlements
+            : $service->loadMissing('entitlements')->entitlements;
+
+        $amount = fn (string $mode, float $value): float => round(
+            $mode === 'fixed' ? $value : $net * $value / 100,
+            2,
+        );
+
+        $resolve = function (string $type) use ($rules, $service, $insured, $amount): float {
+            $rule = $rules->firstWhere('staff_type', $type);
+
+            if ($rule) {
+                $mode = $insured && $rule->insured_due_mode
+                    ? (string) $rule->insured_due_mode
+                    : (string) ($rule->due_mode ?: 'percent');
+                $value = $insured && $rule->insured_due_mode
+                    ? (float) ($rule->insured_due_value ?? $rule->due_value ?? 0)
+                    : (float) ($rule->due_value ?? 0);
+
+                return $amount($mode, $value);
+            }
+
+            // Fallback for catalog rows created before dynamic entitlements.
+            $mode = $insured && $service->{$type.'_insured_due_mode'}
+                ? (string) $service->{$type.'_insured_due_mode'}
+                : (string) ($service->{$type.'_due_mode'} ?: 'percent');
+            $value = $insured && $service->{$type.'_insured_due_mode'}
+                ? (float) ($service->{$type.'_insured_due_value'} ?? $service->{$type.'_due_value'} ?? 100)
+                : (float) ($service->{$type.'_due_value'} ?? 100);
+
+            return $amount($mode, $value);
+        };
+
+        return [
+            'doctor' => max(0, $resolve('doctor')),
+            'nurse' => max(0, $resolve('nurse')),
+        ];
+    }
+
     private function shiftSummary(ReceptionShift $shift): array
     {
         $shift->loadMissing(['opener:id,name,username', 'closer:id,name,username', 'branch:id,name_ar,name_en']);
@@ -2302,7 +2379,7 @@ class ReceptionController extends Controller
 
         $openDepartments = $shift->departmentSessions()
             ->where('status', ReceptionDepartmentSession::STATUS_OPEN)
-            ->with('department:id,name_ar,name_en', 'opener:id,name,username')
+            ->with('department:id,name_ar,name_en', 'opener:id,name,username', 'doctor:id,name,username')
             ->orderBy('id')
             ->get();
 
@@ -2341,6 +2418,17 @@ class ReceptionController extends Controller
         $paidReceipts = 0;
         $unpaidReceipts = 0;
         $insuranceTotal = 0;
+
+        $serviceIds = $visits
+            ->flatMap(fn (ReceptionVisit $visit) => $visit->items
+                ->where('type', ReceptionVisitItem::TYPE_SERVICE)
+                ->pluck('reference_id'))
+            ->filter()
+            ->unique()
+            ->all();
+        $services = $serviceIds !== []
+            ? Service::query()->with('entitlements')->whereIn('id', $serviceIds)->get()->keyBy('id')
+            : collect();
 
         foreach ($visits as $visit) {
             $itemGross = $visit->items->sum(fn ($item) => (float) $item->price);
@@ -2453,6 +2541,14 @@ class ReceptionController extends Controller
                     continue;
                 }
 
+                $service = $item->reference_id ? $services->get((int) $item->reference_id) : null;
+                $insured = $visit->insurance_provider_id !== null
+                    || (float) $visit->insurance_company_amount > 0
+                    || (float) $item->insurance_amount > 0;
+                $dues = $service
+                    ? $this->serviceEntitlements($service, $net, $insured)
+                    : ['doctor' => $net, 'nurse' => $net];
+
                 $doctorId = ! empty($item->doctor_id) ? (int) $item->doctor_id : null;
                 $nurseIds = array_values(array_unique(array_filter(array_map(
                     'intval',
@@ -2463,12 +2559,12 @@ class ReceptionController extends Controller
                     if (! isset($staffTotals[$doctorId])) {
                         $staffTotals[$doctorId] = ['role' => 'doctor', 'amount' => 0, 'count' => 0];
                     }
-                    $staffTotals[$doctorId]['amount'] += $net;
+                    $staffTotals[$doctorId]['amount'] += $dues['doctor'];
                     $staffTotals[$doctorId]['count'] += 1;
                 }
 
                 if ($nurseIds !== []) {
-                    $nurseShare = round($net / count($nurseIds), 2);
+                    $nurseShare = round($dues['nurse'] / count($nurseIds), 2);
                     foreach ($nurseIds as $nurseId) {
                         if (! isset($staffTotals[$nurseId])) {
                             $staffTotals[$nurseId] = ['role' => 'nurse', 'amount' => 0, 'count' => 0];
@@ -2516,6 +2612,8 @@ class ReceptionController extends Controller
                 'department_id' => $session->department_id,
                 'name_ar' => $session->department?->name_ar,
                 'name_en' => $session->department?->name_en,
+                'doctor_id' => $session->doctor_id,
+                'doctor_name' => $session->doctor?->name ?: $session->doctor?->username,
                 'opened_by_name' => $session->opener?->name ?: $session->opener?->username,
                 'opened_at' => $session->opened_at?->toIso8601String(),
             ])->values()->all(),

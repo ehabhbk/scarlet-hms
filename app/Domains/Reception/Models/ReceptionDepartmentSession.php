@@ -18,6 +18,7 @@ class ReceptionDepartmentSession extends Model
         'reception_shift_id',
         'branch_id',
         'department_id',
+        'doctor_id',
         'session_date',
         'opened_by',
         'opened_at',
@@ -53,6 +54,11 @@ class ReceptionDepartmentSession extends Model
     public function opener(): BelongsTo
     {
         return $this->belongsTo(User::class, 'opened_by');
+    }
+
+    public function doctor(): BelongsTo
+    {
+        return $this->belongsTo(User::class, 'doctor_id');
     }
 
     public function closer(): BelongsTo

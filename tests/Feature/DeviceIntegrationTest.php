@@ -86,6 +86,72 @@ class DeviceIntegrationTest extends ApiTestCase
         ]);
     }
 
+    public function test_fetch_devices_accepts_results_tagged_with_either_sample_identifier(): void
+    {
+        $this->actingAsRole('super_admin');
+
+        $test = LabTest::query()->create([
+            'code' => 'CBC-FETCH',
+            'name_ar' => 'صورة دم كاملة',
+            'name_en' => 'Complete Blood Count',
+            'price' => 100,
+            'is_active' => true,
+        ]);
+        $parameter = LabTestParameter::query()->create([
+            'lab_test_id' => $test->id,
+            'code' => 'HB',
+            'name_ar' => 'الهيموجلوبين',
+            'name_en' => 'Hemoglobin',
+            'unit' => 'g/dL',
+            'reference_range' => '12.0 - 16.0',
+            'sort_order' => 1,
+        ]);
+        $patient = Patient::factory()->create();
+        $order = LabOrder::query()->create([
+            'order_number' => 'LAB-900003',
+            'registration_number' => '17',
+            'patient_id' => $patient->id,
+            'branch_id' => $this->branch->id,
+            'status' => LabOrder::STATUS_ORDERED,
+            'ordered_at' => now(),
+        ]);
+        $item = $order->items()->create([
+            'lab_test_id' => $test->id,
+            'status' => LabOrderItem::STATUS_PENDING,
+            'sample_collected_at' => now(),
+        ]);
+        $device = LabDevice::query()->create([
+            'code' => 'CBC-FETCH-01',
+            'name' => 'محلل صورة الدم',
+            'protocol' => 'HL7',
+            'status' => 'active',
+            'direction' => 'bidirectional',
+        ]);
+        $test->devices()->attach($device);
+
+        // The analyzer labels the sample with order_number (28) while reception
+        // created it with registration_number (17). Both must be accepted.
+        $raw = implode("\r", [
+            'MSH|^~\\&|ANALYZER|CBC-FETCH-01|LIS|HMS|20261130120000||ORU^R01|MSG-FETCH|P|2.5',
+            'PID|1||'.$patient->mrn.'||Test^Patient',
+            'OBR|1|28||CBC-FETCH^Complete Blood Count|||20261130115500',
+            'OBX|1|NM|HB^Hemoglobin|1|14.2|g/dL|12.0 - 16.0|N|||F',
+        ]);
+        app(DeviceMessageIngestService::class)->ingestLab($raw, ['device_id' => $device->id]);
+
+        $response = $this->postJson("/api/v1/lab-orders/{$order->id}/fetch-devices")->assertOk();
+
+        $this->assertCount(1, $response->json('data.polls'));
+        $this->assertCount(1, $response->json('data.values'));
+        $this->assertSame($item->id, $response->json('data.values.0.lab_order_item_id'));
+        $this->assertSame('14.2', $response->json('data.values.0.values.0.value'));
+        $this->assertDatabaseHas('lab_result_values', [
+            'lab_order_item_id' => $item->id,
+            'lab_test_parameter_id' => $parameter->id,
+            'value' => '14.2',
+        ]);
+    }
+
     public function test_it_can_reprocess_an_unmatched_message_after_sample_collection(): void
     {
         $test = LabTest::query()->create([

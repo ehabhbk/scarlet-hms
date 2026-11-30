@@ -135,7 +135,12 @@ class LabDeviceController extends Controller
         $result = $poller->poll($device, 'lab');
 
         return $result['ok']
-            ? ApiResponse::success($result, 'تم استجواب الجهاز واستيراد الردود للمراجعة.')
-            : ApiResponse::error($result['error'] ?? 'تعذر استجواب الجهاز.', $result, 422, 'device_poll_failed');
+            ? ApiResponse::success($result, 'تم استجواب الجهاز واستيراد '.$result['imported'].' رد للمراجعة.')
+            : ApiResponse::error(
+                $result['error'] ?? 'تعذر استجواب الجهاز.',
+                $result,
+                422,
+                'device_poll_failed',
+            );
     }
 }

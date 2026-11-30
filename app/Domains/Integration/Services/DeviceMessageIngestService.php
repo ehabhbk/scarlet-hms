@@ -342,16 +342,27 @@ class DeviceMessageIngestService
         }
 
         // Reception-created lab orders use the global registration number as
-        // their device/barcode reference; standalone orders keep order_number.
-        $orderNumber = (string) ($order->registration_number ?? $order->order_number);
+        // their device/barcode reference, while standalone orders and many
+        // analyzers label results with order_number. Accept both so a result
+        // imported under one identifier is still visible to the fetch buttons.
+        $references = array_values(array_unique(array_filter([
+            $order->registration_number,
+            $order->order_number,
+        ], fn ($value) => filled($value))));
+        $references = array_map('strval', $references);
         $mrn = $order->patient?->mrn;
 
         $messages = LabDeviceMessage::query()
             ->with('device:id,code,name,protocol,host,port,status')
             ->whereIn('lab_device_id', $deviceIds)
-            ->where(function ($query) use ($orderNumber): void {
-                $query->where('parsed_summary', 'like', '%ORDER='.$orderNumber.'%')
-                    ->orWhere('raw_message', 'like', '%'.$orderNumber.'%');
+            ->where(function ($query) use ($references, $mrn): void {
+                foreach ($references as $reference) {
+                    $query->orWhere('parsed_summary', 'like', '%ORDER='.$reference.'%')
+                        ->orWhere('raw_message', 'like', '%'.$reference.'%');
+                }
+                if (filled($mrn)) {
+                    $query->orWhere('raw_message', 'like', '%'.$mrn.'%');
+                }
             })
             ->orderByDesc('received_at')
             ->limit(50)
@@ -363,8 +374,10 @@ class DeviceMessageIngestService
                 ? (string) $parsed['order_number']
                 : null;
 
-            if ($messageOrder !== null && $messageOrder !== $orderNumber) {
-                continue;
+            if ($messageOrder !== null && ! in_array($messageOrder, $references, true)) {
+                if (! filled($mrn) || (string) ($parsed['patient_mrn'] ?? '') !== (string) $mrn) {
+                    continue;
+                }
             }
 
             if ($messageOrder === null) {

@@ -4,7 +4,10 @@ namespace App\Http\Controllers\Api\V1;
 
 use App\Domains\Billing\Models\Invoice;
 use App\Domains\Identity\Models\User;
+use App\Domains\Integration\Services\DeviceMessageIngestService;
+use App\Domains\Integration\Services\DevicePollerService;
 use App\Domains\Insurance\Models\PatientInsurance;
+use App\Domains\Laboratory\Models\LabDevice;
 use App\Domains\Laboratory\Models\LabOrder;
 use App\Domains\Laboratory\Models\LabOrderItem;
 use App\Domains\Laboratory\Models\LabTest;
@@ -19,7 +22,11 @@ use Illuminate\Support\Facades\DB;
 
 class LabOrderController extends Controller
 {
-    public function __construct(private readonly SequenceService $sequences) {}
+    public function __construct(
+        private readonly SequenceService $sequences,
+        private readonly DevicePollerService $poller,
+        private readonly DeviceMessageIngestService $ingest,
+    ) {}
 
     private function hasFullLabAccess(User $user): bool
     {
@@ -575,6 +582,75 @@ class LabOrderController extends Controller
         }
 
         return ApiResponse::success($item->fresh(['test', 'values.parameter']), 'Approval withdrawn; result can be edited.');
+    }
+
+    /**
+     * Actively query the devices mapped to this sample (or one of its tests).
+     * Replies go through the normal ingest pipeline and remain unsigned;
+     * ready values are returned in the same response for immediate review.
+     */
+    public function fetchDevices(Request $request, LabOrder $order): JsonResponse
+    {
+        $data = $request->validate([
+            'device_id' => ['nullable', 'integer', 'exists:lab_devices,id'],
+            'item_id' => ['nullable', 'integer', 'exists:lab_order_items,id'],
+        ]);
+
+        $order->loadMissing(['patient:id,mrn', 'items.test.devices']);
+
+        $selectedItem = null;
+        if (! empty($data['item_id'])) {
+            $selectedItem = $order->items->firstWhere('id', (int) $data['item_id']);
+            abort_if(! $selectedItem, 422, 'الفحص المحدد لا ينتمي إلى هذه العينة.');
+            $items = collect([$selectedItem]);
+        } else {
+            $items = $order->items->filter(
+                fn (LabOrderItem $item) => $item->sample_collected_at !== null
+                    && $item->status !== LabOrderItem::STATUS_APPROVED,
+            );
+        }
+
+        $devices = $items
+            ->flatMap(fn (LabOrderItem $item) => ($item->test?->devices ?? collect()))
+            ->filter(fn (LabDevice $device) => $device->status === 'active')
+            ->unique('id')
+            ->values();
+
+        if (! empty($data['device_id'])) {
+            $devices = $devices->where('id', (int) $data['device_id'])->values();
+            abort_if($devices->isEmpty(), 422, 'الجهاز المحدد غير مرتبط بفحوص هذه العينة.');
+        }
+
+        abort_if($devices->isEmpty(), 422, 'لا توجد أجهزة مرتبطة بفحوص هذه العينة.');
+
+        $registration = $order->registration_number ?: $order->order_number;
+        $context = [
+            'registration_number' => $registration,
+            'sample_number' => $registration,
+            'order_number' => $order->order_number,
+            'patient_mrn' => $order->patient?->mrn,
+        ];
+
+        $polls = $devices->map(fn (LabDevice $device): array => [
+            'device' => [
+                'id' => $device->id,
+                'code' => $device->code,
+                'name' => $device->name,
+            ],
+            'result' => $this->poller->poll($device, 'lab', $context),
+        ])->values()->all();
+
+        if ($selectedItem) {
+            $ready = $this->ingest->readyValuesForItem($selectedItem);
+            $values = $ready ? [$ready] : [];
+        } else {
+            $values = $this->ingest->readyValuesForOrder($order);
+        }
+
+        return ApiResponse::success([
+            'polls' => $polls,
+            'values' => $values,
+        ], 'تم استجواب الأجهزة — أي ردود واردة تنتظر المراجعة والتوقيع.');
     }
 
     /**
