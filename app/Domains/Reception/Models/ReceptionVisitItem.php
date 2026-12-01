@@ -17,7 +17,7 @@ class ReceptionVisitItem extends Model
     protected $fillable = [
         'reception_visit_id', 'type', 'reference_id', 'code', 'name_ar',
         'name_en', 'price', 'discount_type', 'discount_value', 'discount_amount',
-        'net_price', 'patient_amount', 'insurance_amount', 'discounted_by',
+        'net_price', 'patient_amount', 'paid_amount', 'insurance_amount', 'discounted_by',
         'quantity', 'reference_number', 'revenue_account_id',
         'doctor_id', 'nurse_id', 'nurse_ids', 'encounter_id',
     ];
@@ -30,6 +30,7 @@ class ReceptionVisitItem extends Model
             'discount_amount' => 'decimal:2',
             'net_price' => 'decimal:2',
             'patient_amount' => 'decimal:2',
+            'paid_amount' => 'decimal:2',
             'insurance_amount' => 'decimal:2',
             'quantity' => 'integer',
             'nurse_ids' => 'array',

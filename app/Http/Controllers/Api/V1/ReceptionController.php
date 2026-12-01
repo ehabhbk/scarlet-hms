@@ -669,6 +669,32 @@ class ReceptionController extends Controller
         $labIds = array_values(array_unique(array_map('intval', $data['lab_test_ids'] ?? [])));
         $radiologyIds = array_values(array_unique(array_map('intval', $data['radiology_study_ids'] ?? [])));
 
+        $existingServiceIds = $receptionVisit->items()
+            ->where('type', ReceptionVisitItem::TYPE_SERVICE)
+            ->pluck('reference_id')
+            ->map(fn ($id) => (int) $id)
+            ->all();
+        $existingLabIds = $receptionVisit->items()
+            ->where('type', ReceptionVisitItem::TYPE_LAB)
+            ->pluck('reference_id')
+            ->map(fn ($id) => (int) $id)
+            ->all();
+        $existingRadiologyIds = $receptionVisit->items()
+            ->where('type', ReceptionVisitItem::TYPE_RADIOLOGY)
+            ->pluck('reference_id')
+            ->map(fn ($id) => (int) $id)
+            ->all();
+
+        $serviceIds = array_values(array_diff($serviceIds, $existingServiceIds));
+        $labIds = array_values(array_diff($labIds, $existingLabIds));
+        $radiologyIds = array_values(array_diff($radiologyIds, $existingRadiologyIds));
+
+        if ($serviceIds === [] && $labIds === [] && $radiologyIds === []) {
+            throw ValidationException::withMessages([
+                'items' => ['All selected items are already assigned to this visit.'],
+            ]);
+        }
+
         $assignments = [];
         foreach ($data['assignments'] ?? [] as $assignment) {
             if (($assignment['type'] ?? null) !== ReceptionVisitItem::TYPE_SERVICE) {
@@ -1069,6 +1095,7 @@ class ReceptionController extends Controller
             'payments' => ['required', 'array', 'min:1'],
             'payments.*.payment_method_id' => ['required', 'integer', Rule::exists('payment_methods', 'id')->where('is_active', true)],
             'payments.*.amount' => ['required', 'numeric', 'min:0'],
+            'item_id' => ['nullable', 'integer'],
             'notes' => ['nullable', 'string', 'max:500'],
         ]);
 
@@ -1083,10 +1110,21 @@ class ReceptionController extends Controller
         $items = $receptionVisit->items()->get();
         abort_if($items->isEmpty(), 422, 'This receipt has no assigned items to collect.');
 
-        $gross = round((float) $items->sum(fn ($item) => (float) $item->price), 2);
-        $discount = round((float) $items->sum(fn ($item) => (float) $item->discount_amount), 2);
-        $net = round($gross - $discount, 2);
-        [$patientAmount] = $this->insuranceSplit($receptionVisit->insuranceProvider, $net);
+        $targetItem = null;
+        if (! empty($data['item_id'])) {
+            $targetItem = $items->firstWhere('id', (int) $data['item_id']);
+            abort_if(! $targetItem, 422, 'The selected item does not belong to this receipt.');
+        }
+
+        if ($targetItem) {
+            $patientAmount = round((float) $targetItem->patient_amount - (float) $targetItem->paid_amount, 2);
+            abort_if($patientAmount <= 0.01, 422, 'This item is already paid.');
+        } else {
+            $gross = round((float) $items->sum(fn ($item) => (float) $item->price), 2);
+            $discount = round((float) $items->sum(fn ($item) => (float) $item->discount_amount), 2);
+            $net = round($gross - $discount, 2);
+            [$patientAmount] = $this->insuranceSplit($receptionVisit->insuranceProvider, $net);
+        }
 
         abort_if($patientAmount <= 0, 422, 'This receipt has no patient share to collect.');
 
@@ -1098,7 +1136,39 @@ class ReceptionController extends Controller
             ]);
         }
 
-        $visit = DB::transaction(fn () => $this->applyPaymentSplits($receptionVisit, $splits, $actor, $data['notes'] ?? null));
+        if ($targetItem) {
+            $visit = DB::transaction(function () use ($receptionVisit, $targetItem, $splits, $actor, $data, $paidTotal) {
+                $firstMethod = $splits[0]['method'];
+
+                foreach ($splits as $split) {
+                    Payment::create([
+                        'invoice_id' => $receptionVisit->invoice_id,
+                        'payment_number' => $this->sequences->next('payment', 'PAY', 6),
+                        'method' => $split['method']->code,
+                        'amount' => $split['amount'],
+                        'reference' => $receptionVisit->receipt_number,
+                        'paid_at' => now(),
+                        'collected_by' => $actor->id,
+                    ]);
+                }
+
+                $targetItem->increment('paid_amount', $paidTotal);
+
+                $receptionVisit->update([
+                    'payment_splits' => $this->serializePaymentSplits($splits),
+                    'payment_method_id' => $firstMethod->id,
+                    'payment_method_code' => $firstMethod->code,
+                    'payment_method_name_ar' => $firstMethod->name_ar,
+                    'payment_method_name_en' => $firstMethod->name_en,
+                    'collected_by' => $actor->id,
+                    'notes' => $data['notes'] ?? $receptionVisit->notes,
+                ]);
+
+                return $receptionVisit->fresh();
+            });
+        } else {
+            $visit = DB::transaction(fn () => $this->applyPaymentSplits($receptionVisit, $splits, $actor, $data['notes'] ?? null));
+        }
 
         return ApiResponse::success($this->receiptPayload($visit), 'Payment collected.');
     }
@@ -1114,6 +1184,7 @@ class ReceptionController extends Controller
             'payments' => ['required', 'array', 'min:1'],
             'payments.*.payment_method_id' => ['required', 'integer', Rule::exists('payment_methods', 'id')->where('is_active', true)],
             'payments.*.amount' => ['required', 'numeric', 'min:0'],
+            'item_id' => ['nullable', 'integer'],
             'notes' => ['nullable', 'string', 'max:500'],
         ]);
 
@@ -2295,6 +2366,7 @@ class ReceptionController extends Controller
                 'discount_amount' => $item->discount_amount,
                 'net_price' => $item->net_price,
                 'patient_amount' => $item->patient_amount,
+                'paid_amount' => $item->paid_amount,
                 'insurance_amount' => $item->insurance_amount,
                 'quantity' => $item->quantity,
                 'reference_id' => $item->reference_id,

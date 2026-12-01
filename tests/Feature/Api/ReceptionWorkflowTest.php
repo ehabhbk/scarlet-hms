@@ -102,39 +102,21 @@ class ReceptionWorkflowTest extends ApiTestCase
         $this->assertEquals($this->nurse->id, $encounter->nurse_id);
 
         $extra = $this->postJson('/api/v1/reception/visits/'.$firstVisitId.'/items', [
-            'service_ids' => [$service->id],
             'lab_test_ids' => [$lab->id],
             'radiology_study_ids' => [$study->id],
-            'assignments' => [[
-                'type' => 'service',
-                'id' => $service->id,
-                'doctor_id' => $this->doctor->id,
-                'nurse_id' => $this->nurse->id,
-            ]],
-            'discounts' => [[
-                'type' => 'service',
-                'id' => $service->id,
-                'discount_type' => 'percent',
-                'discount_value' => 10,
-            ]],
             'payment_method_id' => $cash->id,
             'insurance_provider_id' => $this->provider->id,
         ])->assertCreated();
 
         $secondVisitId = (int) $extra->json('data.id');
         $this->assertNotEquals($firstVisitId, $secondVisitId);
-        $this->assertCount(3, $extra->json('data.items'));
-        $this->assertEqualsWithDelta(30, (float) $extra->json('data.discount_amount'), 0.01);
-        $this->assertEqualsWithDelta(1210, (float) $extra->json('data.patient_amount'), 0.01);
-        $this->assertEqualsWithDelta(1210, (float) $extra->json('data.insurance_company_amount'), 0.01);
+        $this->assertCount(2, $extra->json('data.items'));
+        $this->assertEqualsWithDelta(0, (float) $extra->json('data.discount_amount'), 0.01);
+        $this->assertEqualsWithDelta(1075, (float) $extra->json('data.patient_amount'), 0.01);
+        $this->assertEqualsWithDelta(1075, (float) $extra->json('data.insurance_company_amount'), 0.01);
         $this->assertNotNull($extra->json('data.insurance_claim_number'));
 
         $this->assertJournalBalanced($secondVisitId);
-
-        $serviceAssignment = collect($extra->json('data.items'))
-            ->firstWhere('type', 'service');
-        $this->assertEquals($this->doctor->id, $serviceAssignment['doctor_id']);
-        $this->assertEquals($this->nurse->id, $serviceAssignment['nurse_id']);
 
         $this->postJson('/api/v1/reception/departments/'.$this->department->id.'/close')
             ->assertOk();
@@ -142,7 +124,7 @@ class ReceptionWorkflowTest extends ApiTestCase
         $this->postJson('/api/v1/reception/shifts/'.ReceptionVisit::query()->findOrFail($firstVisitId)->reception_shift_id.'/close')
             ->assertOk();
 
-        $itemId = (int) $serviceAssignment['id'];
+        $itemId = (int) collect($extra->json('data.items'))->first()['id'];
 
         $this->patchJson('/api/v1/reception/items/'.$itemId, [
             'doctor_id' => $this->doctor->id,
@@ -163,7 +145,7 @@ class ReceptionWorkflowTest extends ApiTestCase
 
         $this->deleteJson('/api/v1/reception/items/'.$itemId)->assertOk();
         $afterDelete = $this->getJson('/api/v1/reception/visits/'.$secondVisitId)->assertOk()->json('data');
-        $this->assertCount(2, $afterDelete['items']);
+        $this->assertCount(1, $afterDelete['items']);
         $this->assertJournalBalanced($secondVisitId);
 
         $entriesBeforePaymentDelete = JournalEntry::query()
@@ -182,7 +164,7 @@ class ReceptionWorkflowTest extends ApiTestCase
                 ->count()
         );
 
-        $remainingItemId = (int) collect($afterPaymentDelete['items'])->firstWhere('type', 'lab')['id'];
+        $remainingItemId = (int) collect($afterPaymentDelete['items'])->first()['id'];
         $this->patchJson('/api/v1/reception/items/'.$remainingItemId, [
             'discount_type' => 'amount',
             'discount_value' => 15,
