@@ -26,6 +26,8 @@ use App\Http\Controllers\Api\V1\WardController;
 use App\Http\Controllers\Api\V1\InvoiceController;
 use App\Http\Controllers\Api\V1\InsuranceClaimController;
 use App\Http\Controllers\Api\V1\InsuranceProviderController;
+use App\Http\Controllers\Api\V1\InsuranceProviderRelationController;
+use App\Http\Controllers\Api\V1\InsuranceSubsidiaryController;
 use App\Http\Controllers\Api\V1\LabOrderController;
 use App\Http\Controllers\Api\V1\LabOrderItemController;
 use App\Http\Controllers\Api\V1\LabTestController;
@@ -387,6 +389,58 @@ Route::prefix('v1')->group(function () {
             ->middleware('permission:insurance.manage')
             ->name('api.insurance-providers.destroy');
 
+        Route::get('insurance-providers/{provider}/subsidiaries', [InsuranceSubsidiaryController::class, 'index'])
+            ->middleware('permission:insurance.view')
+            ->name('api.insurance-providers.subsidiaries.index');
+        Route::post('insurance-providers/{provider}/subsidiaries', [InsuranceSubsidiaryController::class, 'store'])
+            ->middleware('permission:insurance.manage')
+            ->name('api.insurance-providers.subsidiaries.store');
+        Route::match(['put', 'patch'], 'insurance-subsidiaries/{subsidiary}', [InsuranceSubsidiaryController::class, 'update'])
+            ->middleware('permission:insurance.manage')
+            ->name('api.insurance-subsidiaries.update');
+        Route::delete('insurance-subsidiaries/{subsidiary}', [InsuranceSubsidiaryController::class, 'destroy'])
+            ->middleware('permission:insurance.manage')
+            ->name('api.insurance-subsidiaries.destroy');
+
+        Route::get('insurance-providers/{provider}/relations', [InsuranceProviderRelationController::class, 'index'])
+            ->middleware('permission:insurance.view')
+            ->name('api.insurance-providers.relations.index');
+        Route::post('insurance-providers/{provider}/relations', [InsuranceProviderRelationController::class, 'store'])
+            ->middleware('permission:insurance.manage')
+            ->name('api.insurance-providers.relations.store');
+        Route::delete('insurance-provider-relations/{relation}', [InsuranceProviderRelationController::class, 'destroy'])
+            ->middleware('permission:insurance.manage')
+            ->name('api.insurance-provider-relations.destroy');
+
+        Route::post('insurance-providers/{provider}/contract-items', [InsuranceContractController::class, 'addProviderItem'])
+            ->middleware('permission:insurance.manage')
+            ->name('api.insurance-providers.contract-items.store');
+        Route::post('insurance-providers/{provider}/contracts/copy', [InsuranceContractController::class, 'copy'])
+            ->middleware('permission:insurance.manage')
+            ->name('api.insurance-providers.contracts.copy');
+        Route::get('insurance-contracts/{contract}/export', [InsuranceContractController::class, 'export'])
+            ->middleware('permission:insurance.view')
+            ->name('api.insurance-contracts.export');
+        Route::get('insurance-contracts/{contract}/pdf', [InsuranceContractController::class, 'pdf'])
+            ->middleware('permission:insurance.view')
+            ->name('api.insurance-contracts.pdf');
+        Route::get('insurance-claims/export', [InsuranceClaimController::class, 'export'])
+            ->middleware('permission:insurance.view')
+            ->name('api.insurance-claims.export');
+
+        Route::get('insurance-providers/{provider}/coverages', [InsuranceProviderController::class, 'indexCoverages'])
+            ->middleware('permission:insurance.view')
+            ->name('api.insurance-providers.coverages.index');
+        Route::post('insurance-providers/{provider}/coverages', [InsuranceProviderController::class, 'storeCoverage'])
+            ->middleware('permission:insurance.manage')
+            ->name('api.insurance-providers.coverages.store');
+        Route::match(['put', 'patch'], 'insurance-providers/{provider}/coverages/{coverage}', [InsuranceProviderController::class, 'updateCoverage'])
+            ->middleware('permission:insurance.manage')
+            ->name('api.insurance-providers.coverages.update');
+        Route::delete('insurance-providers/{provider}/coverages/{coverage}', [InsuranceProviderController::class, 'destroyCoverage'])
+            ->middleware('permission:insurance.manage')
+            ->name('api.insurance-providers.coverages.destroy');
+
         Route::get('patient-insurances', [PatientInsuranceController::class, 'index'])
             ->middleware('permission:insurance.view')
             ->name('api.patient-insurances.index');
@@ -693,6 +747,12 @@ Route::prefix('v1')->group(function () {
         Route::post('insurance-contracts/{contract}/services', [InsuranceContractController::class, 'addService'])
             ->middleware('permission:insurance.manage')
             ->name('api.insurance-contracts.services');
+        Route::match(['put', 'patch'], 'insurance-contract-services/{service}', [InsuranceContractController::class, 'updateService'])
+            ->middleware('permission:insurance.manage')
+            ->name('api.insurance-contract-services.update');
+        Route::delete('insurance-contract-services/{service}', [InsuranceContractController::class, 'destroyService'])
+            ->middleware('permission:insurance.manage')
+            ->name('api.insurance-contract-services.destroy');
 
         /*
         |--------------------------------------------------------------------------

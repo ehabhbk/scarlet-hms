@@ -8,7 +8,7 @@ use Illuminate\Database\Eloquent\Relations\BelongsTo;
 class InsuranceContractService extends Model
 {
     protected $fillable = [
-        'insurance_contract_id', 'service_code', 'service_name', 'price',
+        'insurance_contract_id', 'category', 'item_id', 'service_code', 'service_name', 'price',
         'patient_share_percent', 'company_share_percent',
     ];
 

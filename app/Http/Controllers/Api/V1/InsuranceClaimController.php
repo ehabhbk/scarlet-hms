@@ -9,6 +9,7 @@ use App\Support\Http\ApiResponse;
 use App\Support\Sequences\SequenceService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Illuminate\Http\Response;
 use Illuminate\Support\Facades\DB;
 
 class InsuranceClaimController extends Controller
@@ -28,9 +29,63 @@ class InsuranceClaimController extends Controller
             $query->where('patient_id', $patientId);
         }
 
+        if ($providerId = $request->integer('insurance_provider_id')) {
+            $query->where('insurance_provider_id', $providerId);
+        }
+
         $claims = $query->orderByDesc('created_at')->paginate(min(max($request->integer('per_page', 20), 5), 100));
 
         return ApiResponse::paginated($claims, $claims);
+    }
+
+    /**
+     * Export insurance claims as an Excel/CSV file, optionally filtered by
+     * the decision period (submitted_at between start and end).
+     */
+    public function export(Request $request): Response
+    {
+        $query = InsuranceClaim::query()
+            ->with(['patient:id,mrn,first_name_ar,last_name_ar', 'provider:id,name,code', 'invoice:id,invoice_number']);
+
+        if ($start = $request->input('start')) {
+            $query->whereDate('submitted_at', '>=', $start);
+        }
+        if ($end = $request->input('end')) {
+            $query->whereDate('submitted_at', '<=', $end);
+        }
+        if ($providerId = $request->integer('insurance_provider_id')) {
+            $query->where('insurance_provider_id', $providerId);
+        }
+
+        $claims = $query->orderByDesc('created_at')->get();
+
+        $rows = [
+            ['claim_number', 'patient_mrn', 'patient_name', 'provider', 'invoice', 'claimed_amount', 'approved_amount', 'status', 'submitted_at', 'decided_at'],
+        ];
+        foreach ($claims as $claim) {
+            $rows[] = [
+                (string) $claim->claim_number,
+                (string) ($claim->patient?->mrn ?? ''),
+                (string) ($claim->patient ? trim(($claim->patient->first_name_ar ?? '').' '.($claim->patient->last_name_ar ?? '')) : ''),
+                (string) ($claim->provider?->name ?? ''),
+                (string) ($claim->invoice?->invoice_number ?? ''),
+                (string) $claim->claimed_amount,
+                (string) $claim->approved_amount,
+                (string) $claim->status,
+                (string) ($claim->submitted_at?->toDateTimeString() ?? ''),
+                (string) ($claim->decided_at?->toDateTimeString() ?? ''),
+            ];
+        }
+
+        $csv = '';
+        foreach ($rows as $row) {
+            $csv .= implode(',', array_map(fn ($value) => '"'.str_replace('"', '""', (string) $value).'"', $row))."\r\n";
+        }
+
+        return response($csv, 200, [
+            'Content-Type' => 'text/csv; charset=UTF-8',
+            'Content-Disposition' => 'attachment; filename="insurance-claims-'.now()->format('Y-m-d').'.csv"',
+        ]);
     }
 
     public function store(Request $request): JsonResponse

@@ -141,7 +141,21 @@ class PatientController extends Controller
         $data = $request->validated();
         $hasInsuranceField = array_key_exists('insurance_provider_id', $data);
         $insuranceProviderId = $data['insurance_provider_id'] ?? null;
-        unset($data['insurance_provider_id']);
+        $policyNumber = $data['policy_number'] ?? null;
+        $guarantorName = $data['guarantor_name'] ?? null;
+        $relationType = $data['insurance_relation_type'] ?? null;
+        $subsidiaryId = $data['insurance_subsidiary_id'] ?? null;
+        $hasPolicy = array_key_exists('policy_number', $data);
+        $hasGuarantor = array_key_exists('guarantor_name', $data);
+        $hasRelation = array_key_exists('insurance_relation_type', $data);
+        $hasSubsidiary = array_key_exists('insurance_subsidiary_id', $data);
+        unset(
+            $data['insurance_provider_id'],
+            $data['policy_number'],
+            $data['guarantor_name'],
+            $data['insurance_relation_type'],
+            $data['insurance_subsidiary_id'],
+        );
 
         $patient = $this->patientService->update(
             $patient,
@@ -151,7 +165,18 @@ class PatientController extends Controller
 
         if ($hasInsuranceField) {
             if ($insuranceProviderId) {
-                $this->syncPatientInsurance($patient, (int) $insuranceProviderId);
+                $this->syncPatientInsurance(
+                    $patient,
+                    (int) $insuranceProviderId,
+                    $policyNumber,
+                    $guarantorName,
+                    $relationType,
+                    $subsidiaryId,
+                    $hasPolicy,
+                    $hasGuarantor,
+                    $hasRelation,
+                    $hasSubsidiary,
+                );
             } else {
                 $patient->insurances()->where('status', 'active')->delete();
             }
@@ -160,14 +185,31 @@ class PatientController extends Controller
         return ApiResponse::success(new PatientResource($patient), __('patients.updated'));
     }
 
-    private function syncPatientInsurance(Patient $patient, int $providerId): void
-    {
+    private function syncPatientInsurance(
+        Patient $patient,
+        int $providerId,
+        ?string $policyNumber = null,
+        ?string $guarantorName = null,
+        ?string $relationType = null,
+        ?int $subsidiaryId = null,
+        bool $hasPolicy = false,
+        bool $hasGuarantor = false,
+        bool $hasRelation = false,
+        bool $hasSubsidiary = false,
+    ): void {
         $active = $patient->insurances()
             ->where('status', 'active')
             ->where('insurance_provider_id', $providerId)
             ->first();
 
         if ($active) {
+            $active->update([
+                'policy_number' => $hasPolicy ? ($policyNumber ?: 'POL-'.$patient->id) : $active->policy_number,
+                'guarantor_name' => $hasGuarantor ? $guarantorName : $active->guarantor_name,
+                'insurance_relation_type' => $hasRelation ? $relationType : $active->insurance_relation_type,
+                'insurance_subsidiary_id' => $hasSubsidiary ? $subsidiaryId : $active->insurance_subsidiary_id,
+            ]);
+
             return;
         }
 
@@ -182,7 +224,10 @@ class PatientController extends Controller
                 'status' => 'active',
             ],
             [
-                'policy_number' => 'POL-'.$patient->id,
+                'policy_number' => $policyNumber ?: 'POL-'.$patient->id,
+                'guarantor_name' => $guarantorName,
+                'insurance_relation_type' => $relationType,
+                'insurance_subsidiary_id' => $subsidiaryId,
                 'valid_from' => today()->toDateString(),
             ]
         );

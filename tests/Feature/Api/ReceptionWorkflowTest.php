@@ -754,6 +754,132 @@ class ReceptionWorkflowTest extends ApiTestCase
         }
     }
 
+    public function test_category_specific_coverages_drive_the_insurance_split(): void
+    {
+        $this->actingAsRole('hospital_admin');
+
+        $provider = InsuranceProvider::create([
+            'code' => 'COVINS',
+            'name' => 'Coverage Insurer',
+            'coverage_percent' => 0,
+            'company_share_percent' => 100,
+            'is_active' => true,
+        ]);
+
+        $provider->coverages()->createMany([
+            ['category' => 'service', 'patient_share_percent' => 0, 'company_share_percent' => 100],
+            ['category' => 'lab', 'patient_share_percent' => 40, 'company_share_percent' => 60],
+            ['category' => 'radiology', 'patient_share_percent' => 100, 'company_share_percent' => 0],
+        ]);
+
+        $this->postJson('/api/v1/reception/shifts/open', ['opening_balance' => 0])->assertCreated();
+        $this->postJson('/api/v1/reception/departments/'.$this->department->id.'/open')->assertCreated();
+
+        $cash = PaymentMethod::query()->where('code', 'cash')->firstOrFail();
+        $service = Service::query()->where('code', 'CONSULT')->firstOrFail();
+        $lab = LabTest::query()->where('code', 'CBC')->firstOrFail();
+        $study = RadiologyStudy::query()->where('code', 'MRI-BRAIN')->firstOrFail();
+
+        $register = $this->postJson('/api/v1/reception/visits', [
+            'name' => 'Coverage Patient',
+            'phone' => '0500000099',
+            'gender' => 'male',
+            'age' => 40,
+            'address' => 'Coverage address',
+            'department_id' => $this->department->id,
+            'service_id' => $service->id,
+            'insurance_provider_id' => $provider->id,
+            'payment_method_id' => $cash->id,
+        ])->assertCreated();
+
+        $visitId = (int) $register->json('data.id');
+        $servicePrice = round((float) $service->price, 2);
+        $this->assertEqualsWithDelta(0, (float) $register->json('data.patient_amount'), 0.01);
+        $this->assertEqualsWithDelta($servicePrice, (float) $register->json('data.insurance_company_amount'), 0.01);
+
+        $labPrice = round((float) $lab->price, 2);
+        $studyPrice = round((float) $study->price, 2);
+        $expectedPatient = round($labPrice * 0.4 + $studyPrice, 2);
+        $expectedCompany = round($labPrice * 0.6, 2);
+
+        $extra = $this->postJson('/api/v1/reception/visits/'.$visitId.'/items', [
+            'lab_test_ids' => [$lab->id],
+            'radiology_study_ids' => [$study->id],
+            'insurance_provider_id' => $provider->id,
+            'payment_method_id' => $cash->id,
+        ])->assertCreated();
+
+        $this->assertEqualsWithDelta($expectedPatient, (float) $extra->json('data.patient_amount'), 0.01);
+        $this->assertEqualsWithDelta($expectedCompany, (float) $extra->json('data.insurance_company_amount'), 0.01);
+
+        $this->assertJournalBalanced((int) $extra->json('data.id'));
+    }
+
+    public function test_register_with_relation_and_subsidiary_persists_insurance_and_overrides_split(): void
+    {
+        $this->actingAsRole('hospital_admin');
+
+        $this->provider->update(['company_share_percent' => 50]);
+
+        $this->provider->relations()->create([
+            'relation_type' => 'mother',
+            'label' => 'أم-أب',
+            'patient_share_percent' => 10,
+            'company_share_percent' => 90,
+        ]);
+        $subsidiary = $this->provider->subsidiaries()->create([
+            'name' => 'فرع تجريبي',
+            'code' => 'SUB1',
+        ]);
+
+        $this->postJson('/api/v1/reception/shifts/open', ['opening_balance' => 0])->assertCreated();
+        $this->postJson('/api/v1/reception/departments/'.$this->department->id.'/open')->assertCreated();
+
+        $cash = PaymentMethod::query()->where('code', 'cash')->firstOrFail();
+        $service = Service::query()->where('code', 'CONSULT')->firstOrFail();
+        $gross = round((float) $service->price, 2);
+
+        $response = $this->postJson('/api/v1/reception/visits', [
+            'name' => 'Relation Patient',
+            'phone' => '0500000199',
+            'gender' => 'female',
+            'age' => 30,
+            'address' => 'Relation address',
+            'department_id' => $this->department->id,
+            'service_id' => $service->id,
+            'insurance_provider_id' => $this->provider->id,
+            'insurance_relation_type' => 'أم-أب',
+            'insurance_subsidiary_id' => $subsidiary->id,
+            'guarantor_name' => 'Guarantor Name',
+            'policy_number' => 'POL-REL-1',
+            'payment_method_id' => $cash->id,
+        ])->assertCreated();
+
+        $this->assertEqualsWithDelta(round($gross * 0.1, 2), (float) $response->json('data.patient_amount'), 0.01);
+        $this->assertEqualsWithDelta(round($gross * 0.9, 2), (float) $response->json('data.insurance_company_amount'), 0.01);
+
+        $patient = Patient::query()->findOrFail((int) $response->json('data.patient.id'));
+        $insurance = $patient->insurances()->where('status', 'active')->firstOrFail();
+
+        $this->assertSame('أم-أب', $insurance->insurance_relation_type);
+        $this->assertSame($subsidiary->id, $insurance->insurance_subsidiary_id);
+        $this->assertSame('Guarantor Name', $insurance->guarantor_name);
+        $this->assertSame('POL-REL-1', $insurance->policy_number);
+        $this->assertSame($this->provider->id, $insurance->insurance_provider_id);
+
+        $this->patchJson('/api/v1/patients/'.$patient->id, [
+            'insurance_provider_id' => $this->provider->id,
+            'insurance_relation_type' => null,
+            'insurance_subsidiary_id' => null,
+            'guarantor_name' => null,
+        ])->assertOk();
+
+        $cleared = $patient->insurances()->where('status', 'active')->firstOrFail();
+        $this->assertNull($cleared->insurance_relation_type);
+        $this->assertNull($cleared->insurance_subsidiary_id);
+        $this->assertNull($cleared->guarantor_name);
+    }
+
     private function assertJournalBalanced(int $visitId): void
     {
         $entry = JournalEntry::query()

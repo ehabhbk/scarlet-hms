@@ -420,6 +420,10 @@ class ReceptionController extends Controller
             'age' => ['required_without:patient_id', 'integer', 'min:0', 'max:120'],
             'address' => ['required_without:patient_id', 'string', 'max:255'],
             'insurance_provider_id' => ['nullable', 'integer', Rule::exists('insurance_providers', 'id')->where('is_active', true)],
+            'policy_number' => ['nullable', 'string', 'max:60'],
+            'guarantor_name' => ['nullable', 'string', 'max:255'],
+            'insurance_relation_type' => ['nullable', 'string', 'max:120'],
+            'insurance_subsidiary_id' => ['nullable', 'integer', 'exists:insurance_subsidiaries,id'],
             'department_id' => ['required', 'integer', 'exists:departments,id'],
             'service_id' => ['nullable', 'integer', Rule::exists('services', 'id')->where('is_active', true)],
             'doctor_id' => ['nullable', 'integer', Rule::exists('users', 'id')->where('is_active', true)],
@@ -447,9 +451,10 @@ class ReceptionController extends Controller
             ? Patient::query()->findOrFail($data['patient_id'])
             : null;
         $provider = $this->resolveInsuranceProvider($data['insurance_provider_id'] ?? null, $patient);
+        $relationType = $data['insurance_relation_type'] ?? $this->activeInsuranceRelationType($patient, $provider?->id);
 
         $gross = $service ? round((float) $service->price, 2) : 0;
-        [$patientAmount, $companyAmount] = $this->insuranceSplit($provider, $gross);
+        [$patientAmount, $companyAmount] = $this->insuranceSplit($provider, $gross, 'service', $relationType);
 
         if ($patientAmount > 0 && ! $paymentMethod) {
             throw ValidationException::withMessages([
@@ -464,14 +469,21 @@ class ReceptionController extends Controller
         $visit = DB::transaction(function () use (
             $data, $actor, $branchId, $shift, $session, $department, $service, $paymentMethod,
             $revenueAccount, $provider, $gross, $patientAmount, $companyAmount,
-            $queueDate, $receiptNumber, $registrationNumber
+            $queueDate, $receiptNumber, $registrationNumber, $relationType
         ) {
             $patient = ! empty($data['patient_id'])
                 ? Patient::query()->findOrFail($data['patient_id'])
                 : $this->registerPatient($data, $actor, $branchId, $provider);
 
             if ($provider) {
-                $this->syncPatientInsurance($patient, $provider);
+                $this->syncPatientInsurance(
+                    $patient,
+                    $provider,
+                    $data['policy_number'] ?? null,
+                    $data['guarantor_name'] ?? null,
+                    $relationType,
+                    ! empty($data['insurance_subsidiary_id']) ? (int) $data['insurance_subsidiary_id'] : null,
+                );
             }
 
             $queueNumber = $this->sequences->nextNumber(
@@ -597,6 +609,7 @@ class ReceptionController extends Controller
                     'price' => $gross,
                     'net_price' => $gross,
                     'patient_amount' => $patientAmount,
+                    'paid_amount' => $payment ? $patientAmount : 0,
                     'insurance_amount' => $companyAmount,
                     'quantity' => 1,
                     'reference_number' => null,
@@ -606,6 +619,10 @@ class ReceptionController extends Controller
                     'nurse_ids' => $nurseIds,
                     'encounter_id' => $encounter?->id,
                 ]);
+
+                if ($payment) {
+                    $payment->update(['reception_visit_item_id' => $item->id]);
+                }
 
                 $this->postPaymentJournal(
                     $visit,
@@ -750,6 +767,7 @@ class ReceptionController extends Controller
             $data['insurance_provider_id'] ?? null,
             $receptionVisit->patient
         );
+        $relationType = $this->activeInsuranceRelationType($receptionVisit->patient, $provider?->id);
         $labAccount = $labIds !== [] ? $this->resolveRevenueAccount(null, '4030') : null;
         $radiologyAccount = $radiologyIds !== [] ? $this->resolveRevenueAccount(null, '4040') : null;
 
@@ -859,7 +877,17 @@ class ReceptionController extends Controller
         $gross = round($gross, 2);
         $discountTotal = round($discountTotal, 2);
         $net = round($gross - $discountTotal, 2);
-        [$patientAmount, $companyAmount] = $this->insuranceSplit($provider, $net);
+        $companyAmount = 0.0;
+        foreach ($lines as $line) {
+            $category = match ($line['type']) {
+                ReceptionVisitItem::TYPE_LAB => 'lab',
+                ReceptionVisitItem::TYPE_RADIOLOGY => 'radiology',
+                default => 'service',
+            };
+            $companyAmount += round((float) $line['net_price'] * $this->insuranceCompanyPercent($provider, $category, $relationType) / 100, 2);
+        }
+        $companyAmount = round(min($companyAmount, $net), 2);
+        $patientAmount = round($net - $companyAmount, 2);
 
         if (! $assignOnly && $paymentSplits === [] && $legacyPaymentMethodId && $patientAmount > 0) {
             $paymentMethod = $this->resolvePaymentMethod($legacyPaymentMethodId);
@@ -894,7 +922,7 @@ class ReceptionController extends Controller
         $visit = DB::transaction(function () use (
             $receptionVisit, $data, $actor, $shift, $session, $assignOnly, $paymentMethod, $paymentSplits, $provider,
             $lines, $credits, $gross, $discountTotal, $net, $patientAmount, $companyAmount,
-            $receiptNumber, $registrationNumber, $labTests, $studies
+            $receiptNumber, $registrationNumber, $labTests, $studies, $relationType
         ) {
             foreach ($lines as &$line) {
                 if ($line['lab_test_id']) {
@@ -966,23 +994,7 @@ class ReceptionController extends Controller
                 ]);
             }
 
-            $payments = [];
-            foreach ($paymentSplits as $split) {
-                if ($split['amount'] <= 0) {
-                    continue;
-                }
-                $payments[] = Payment::create([
-                    'invoice_id' => $invoice->id,
-                    'payment_number' => $this->sequences->next('payment', 'PAY', 6),
-                    'method' => $split['method']->code,
-                    'amount' => $split['amount'],
-                    'reference' => $receiptNumber,
-                    'paid_at' => now(),
-                    'collected_by' => $actor->id,
-                    'notes' => 'Reception services and tests',
-                ]);
-            }
-            $payment = $payments[0] ?? null;
+            $payment = null;
 
             $claim = $this->createClaim($receptionVisit->patient, $provider, $invoice, $companyAmount, $actor);
 
@@ -1060,11 +1072,23 @@ class ReceptionController extends Controller
             }
 
             $items = collect($createdItems);
-            $shares = $this->allocateItemShares($items, $patientAmount, $companyAmount);
+            $shares = $this->allocateItemShares($items, $patientAmount, $companyAmount, $provider, $relationType);
             foreach ($items as $item) {
                 $item->update([
                     'patient_amount' => $shares[$item->id]['patient'],
                     'insurance_amount' => $shares[$item->id]['company'],
+                ]);
+            }
+
+            if (! $assignOnly && $patientAmount > 0 && $paymentSplits !== []) {
+                $this->recordVisitItemPayments($visit, $paymentSplits, $actor);
+                $firstPayment = Payment::query()
+                    ->where('reference', $receiptNumber)
+                    ->orderBy('id')
+                    ->first();
+                $visit->update([
+                    'payment_id' => $firstPayment?->id,
+                    'payment_number' => $firstPayment?->payment_number,
                 ]);
             }
 
@@ -1116,59 +1140,34 @@ class ReceptionController extends Controller
             abort_if(! $targetItem, 422, 'The selected item does not belong to this receipt.');
         }
 
-        if ($targetItem) {
-            $patientAmount = round((float) $targetItem->patient_amount - (float) $targetItem->paid_amount, 2);
-            abort_if($patientAmount <= 0.01, 422, 'This item is already paid.');
-        } else {
-            $gross = round((float) $items->sum(fn ($item) => (float) $item->price), 2);
-            $discount = round((float) $items->sum(fn ($item) => (float) $item->discount_amount), 2);
-            $net = round($gross - $discount, 2);
-            [$patientAmount] = $this->insuranceSplit($receptionVisit->insuranceProvider, $net);
-        }
+        $patientAmount = $targetItem
+            ? round((float) $targetItem->patient_amount - (float) $targetItem->paid_amount, 2)
+            : $this->remainingPatientAmount($receptionVisit);
 
-        abort_if($patientAmount <= 0, 422, 'This receipt has no patient share to collect.');
+        abort_if($patientAmount <= 0.01, 422, $targetItem
+            ? 'This item is already paid.'
+            : 'This receipt has no outstanding patient share to collect.');
 
         $splits = $this->buildPaymentSplits($data['payments']);
         $paidTotal = round(array_sum(array_column($splits, 'amount')), 2);
         if (abs($paidTotal - $patientAmount) > 0.01) {
             throw ValidationException::withMessages([
-                'payments' => ['The payment split must equal the patient share of '.$patientAmount.'.'],
+                'payments' => ['The payment split must equal the outstanding patient share of '.$patientAmount.'.'],
             ]);
         }
 
-        if ($targetItem) {
-            $visit = DB::transaction(function () use ($receptionVisit, $targetItem, $splits, $actor, $data, $paidTotal) {
-                $firstMethod = $splits[0]['method'];
+        $visit = DB::transaction(function () use ($receptionVisit, $targetItem, $splits, $actor, $data) {
+            if ($targetItem) {
+                $this->recordItemPayment($receptionVisit, $targetItem, $splits, $actor);
+            } else {
+                $this->recordVisitItemPayments($receptionVisit, $splits, $actor);
+            }
 
-                foreach ($splits as $split) {
-                    Payment::create([
-                        'invoice_id' => $receptionVisit->invoice_id,
-                        'payment_number' => $this->sequences->next('payment', 'PAY', 6),
-                        'method' => $split['method']->code,
-                        'amount' => $split['amount'],
-                        'reference' => $receptionVisit->receipt_number,
-                        'paid_at' => now(),
-                        'collected_by' => $actor->id,
-                    ]);
-                }
+            $receptionVisit->update(['notes' => $data['notes'] ?? $receptionVisit->notes]);
+            $this->rebuildVisitFinancials($receptionVisit->fresh());
 
-                $targetItem->increment('paid_amount', $paidTotal);
-
-                $receptionVisit->update([
-                    'payment_splits' => $this->serializePaymentSplits($splits),
-                    'payment_method_id' => $firstMethod->id,
-                    'payment_method_code' => $firstMethod->code,
-                    'payment_method_name_ar' => $firstMethod->name_ar,
-                    'payment_method_name_en' => $firstMethod->name_en,
-                    'collected_by' => $actor->id,
-                    'notes' => $data['notes'] ?? $receptionVisit->notes,
-                ]);
-
-                return $receptionVisit->fresh();
-            });
-        } else {
-            $visit = DB::transaction(fn () => $this->applyPaymentSplits($receptionVisit, $splits, $actor, $data['notes'] ?? null));
-        }
+            return $receptionVisit->fresh();
+        });
 
         return ApiResponse::success($this->receiptPayload($visit), 'Payment collected.');
     }
@@ -1208,13 +1207,10 @@ class ReceptionController extends Controller
             $items = $visit->items()->get();
             abort_if($items->isEmpty(), 422, 'One of the receipts has no assigned items to collect.');
 
-            $gross = round((float) $items->sum(fn ($item) => (float) $item->price), 2);
-            $discount = round((float) $items->sum(fn ($item) => (float) $item->discount_amount), 2);
-            $net = round($gross - $discount, 2);
-            [$patientAmount] = $this->insuranceSplit($visit->insuranceProvider, $net);
-            abort_if($patientAmount <= 0, 422, 'One of the receipts has no patient share to collect.');
+            $remaining = $this->remainingPatientAmount($visit);
+            abort_if($remaining <= 0.01, 422, 'One of the receipts has no outstanding patient share to collect.');
 
-            $totalPatientAmount = round($totalPatientAmount + $patientAmount, 2);
+            $totalPatientAmount = round($totalPatientAmount + $remaining, 2);
             $orderedVisits[] = $visit;
         }
 
@@ -1222,36 +1218,145 @@ class ReceptionController extends Controller
         $paidTotal = round(array_sum(array_column($splits, 'amount')), 2);
         if (abs($paidTotal - $totalPatientAmount) > 0.01) {
             throw ValidationException::withMessages([
-                'payments' => ['The payment split must equal the total patient share of '.$totalPatientAmount.'.'],
+                'payments' => ['The payment split must equal the outstanding patient share of '.$totalPatientAmount.'.'],
             ]);
         }
 
-        $updated = DB::transaction(fn () => collect($orderedVisits)
-            ->map(fn (ReceptionVisit $visit) => $this->applyPaymentSplits($visit, $splits, $actor, $data['notes'] ?? null)));
+        $updated = DB::transaction(function () use ($orderedVisits, $splits, $actor, $data) {
+            $pool = array_map(fn (array $split) => [
+                'method' => $split['method'],
+                'amount' => round((float) $split['amount'], 2),
+            ], $splits);
 
-        return ApiResponse::success(
-            $updated->map(fn (ReceptionVisit $visit) => $this->receiptPayload($visit))->all(),
-            'All receipts paid.'
-        );
+            return collect($orderedVisits)->map(function (ReceptionVisit $visit) use (&$pool, $actor, $data) {
+                $remaining = $this->remainingPatientAmount($visit);
+                $slice = [];
+
+                foreach ($pool as $index => $row) {
+                    if ($remaining <= 0.01) {
+                        break;
+                    }
+                    if ($row['amount'] <= 0.01) {
+                        continue;
+                    }
+                    $take = round(min($remaining, $row['amount']), 2);
+                    $slice[] = ['method' => $row['method'], 'amount' => $take];
+                    $pool[$index]['amount'] = round($row['amount'] - $take, 2);
+                    $remaining = round($remaining - $take, 2);
+                }
+
+                if ($slice !== []) {
+                    $this->recordVisitItemPayments($visit, $slice, $actor);
+                    $visit->update(['notes' => $data['notes'] ?? $visit->notes]);
+                    $this->rebuildVisitFinancials($visit->fresh());
+                }
+
+                return $this->receiptPayload($visit->fresh());
+            });
+        });
+
+        return ApiResponse::success($updated->all(), 'All receipts paid.');
     }
 
-    private function applyPaymentSplits(ReceptionVisit $visit, array $splits, $actor, ?string $notes = null): ReceptionVisit
+    private function remainingPatientAmount(ReceptionVisit $visit): float
     {
-        $firstMethod = $splits[0]['method'];
+        return round((float) $visit->items()->get()->sum(
+            fn (ReceptionVisitItem $item) => max(0, (float) $item->patient_amount - (float) $item->paid_amount)
+        ), 2);
+    }
 
+    /**
+     * @param  array<int, array{method: PaymentMethod, amount: float}>  $splits
+     */
+    private function recordItemPayment(ReceptionVisit $visit, ReceptionVisitItem $item, array $splits, $actor): void
+    {
+        $paid = 0.0;
+
+        foreach ($splits as $split) {
+            if ($split['amount'] <= 0) {
+                continue;
+            }
+
+            Payment::create([
+                'invoice_id' => $visit->invoice_id,
+                'reception_visit_item_id' => $item->id,
+                'payment_number' => $this->sequences->next('payment', 'PAY', 6),
+                'method' => $split['method']->code,
+                'amount' => round((float) $split['amount'], 2),
+                'reference' => $visit->receipt_number,
+                'paid_at' => now(),
+                'collected_by' => $actor->id,
+            ]);
+
+            $paid = round($paid + (float) $split['amount'], 2);
+        }
+
+        $item->increment('paid_amount', $paid);
+        $this->applyPaymentMethodToVisit($visit, $splits[0]['method'], $actor);
+    }
+
+    /**
+     * Allocate a receipt-level payment across the visit's unpaid items.
+     *
+     * @param  array<int, array{method: PaymentMethod, amount: float}>  $splits
+     */
+    private function recordVisitItemPayments(ReceptionVisit $visit, array $splits, $actor): void
+    {
+        $pool = array_map(fn (array $split) => [
+            'method' => $split['method'],
+            'amount' => round((float) $split['amount'], 2),
+        ], $splits);
+
+        foreach ($visit->items()->orderBy('id')->get() as $item) {
+            $remaining = round((float) $item->patient_amount - (float) $item->paid_amount, 2);
+            if ($remaining <= 0.01) {
+                continue;
+            }
+
+            $paid = 0.0;
+
+            foreach ($pool as $index => $row) {
+                if ($remaining <= 0.01) {
+                    break;
+                }
+                if ($row['amount'] <= 0.01) {
+                    continue;
+                }
+
+                $take = round(min($remaining, $row['amount']), 2);
+                Payment::create([
+                    'invoice_id' => $visit->invoice_id,
+                    'reception_visit_item_id' => $item->id,
+                    'payment_number' => $this->sequences->next('payment', 'PAY', 6),
+                    'method' => $row['method']->code,
+                    'amount' => $take,
+                    'reference' => $visit->receipt_number,
+                    'paid_at' => now(),
+                    'collected_by' => $actor->id,
+                ]);
+
+                $pool[$index]['amount'] = round($row['amount'] - $take, 2);
+                $remaining = round($remaining - $take, 2);
+                $paid = round($paid + $take, 2);
+            }
+
+            if ($paid > 0) {
+                $item->increment('paid_amount', $paid);
+            }
+        }
+
+        $this->applyPaymentMethodToVisit($visit, $splits[0]['method'], $actor);
+    }
+
+    private function applyPaymentMethodToVisit(ReceptionVisit $visit, PaymentMethod $method, $actor): void
+    {
         $visit->update([
-            'payment_splits' => $this->serializePaymentSplits($splits),
-            'payment_method_id' => $firstMethod->id,
-            'payment_method_code' => $firstMethod->code,
-            'payment_method_name_ar' => $firstMethod->name_ar,
-            'payment_method_name_en' => $firstMethod->name_en,
+            'payment_method_id' => $method->id,
+            'payment_method_code' => $method->code,
+            'payment_method_name_ar' => $method->name_ar,
+            'payment_method_name_en' => $method->name_en,
             'collected_by' => $actor->id,
-            'notes' => $notes ?? $visit->notes,
         ]);
-
-        $this->rebuildVisitFinancials($visit->fresh());
-
-        return $visit->fresh();
     }
 
     public function show(ReceptionVisit $receptionVisit): JsonResponse
@@ -1354,6 +1459,7 @@ class ReceptionController extends Controller
                 RadiologyOrder::query()->whereKey($item->reference_id)->delete();
             }
 
+            Payment::query()->where('reception_visit_item_id', $item->id)->delete();
             $item->delete();
             $this->rebuildVisitFinancials($visit->fresh());
         });
@@ -1369,24 +1475,105 @@ class ReceptionController extends Controller
     {
         $this->assertVisitEditable($request, $receptionVisit);
 
-        $paymentQuery = Payment::query()
+        $data = $request->validate([
+            'item_id' => ['nullable', 'integer'],
+        ]);
+
+        $item = null;
+        if (! empty($data['item_id'])) {
+            $item = $receptionVisit->items()->whereKey((int) $data['item_id'])->first();
+            abort_if(! $item, 422, 'The selected item does not belong to this receipt.');
+        }
+
+        $baseQuery = Payment::query()
             ->where('reference', $receptionVisit->receipt_number)
             ->when($receptionVisit->invoice_id, fn ($query) => $query->where('invoice_id', $receptionVisit->invoice_id));
-        abort_if(! $paymentQuery->exists(), 422, 'This receipt has no payment to delete.');
+        abort_if(! (clone $baseQuery)->exists(), 422, 'This receipt has no payment to delete.');
 
-        DB::transaction(function () use ($receptionVisit, $paymentQuery) {
+        $paymentQuery = $baseQuery;
+        if ($item) {
+            $itemQuery = (clone $baseQuery)->where('reception_visit_item_id', $item->id);
+            if ((clone $itemQuery)->exists()) {
+                $paymentQuery = $itemQuery;
+            }
+            // Legacy receipts paid as a whole have no item link; deleting the
+            // payment from an item cancels the receipt payment documents.
+        }
+
+        DB::transaction(function () use ($receptionVisit, $paymentQuery, $item) {
             $paymentQuery->delete();
 
+            if ($item) {
+                $item->update(['paid_amount' => 0]);
+            } else {
+                $receptionVisit->items()->update(['paid_amount' => 0]);
+            }
+
+            $remaining = Payment::query()
+                ->where('reference', $receptionVisit->receipt_number)
+                ->when($receptionVisit->invoice_id, fn ($query) => $query->where('invoice_id', $receptionVisit->invoice_id))
+                ->orderBy('id')
+                ->get();
+
+            if ($remaining->isEmpty()) {
+                $receptionVisit->update([
+                    'payment_id' => null,
+                    'payment_number' => null,
+                    'payment_splits' => null,
+                    'payment_method_id' => null,
+                    'payment_method_code' => null,
+                ]);
+
+                if ($receptionVisit->invoice_id) {
+                    $invoice = $receptionVisit->invoice;
+                    $receptionVisit->invoice()->update([
+                        'paid' => 0,
+                        'balance' => round((float) $invoice->total, 2),
+                        'status' => Invoice::STATUS_ISSUED,
+                    ]);
+                }
+
+                return;
+            }
+
+            $methodMap = PaymentMethod::query()
+                ->whereIn('code', $remaining->pluck('method')->unique()->all())
+                ->get()
+                ->keyBy('code');
+
+            $splits = [];
+            foreach ($remaining->groupBy('method') as $code => $rows) {
+                $method = $methodMap->get($code);
+                if (! $method) {
+                    continue;
+                }
+                $splits[] = [
+                    'method' => $method,
+                    'amount' => round((float) $rows->sum('amount'), 2),
+                ];
+            }
+
+            $firstMethod = $splits[0]['method'] ?? null;
+            $firstPayment = $remaining->first();
+            $paid = round((float) $remaining->sum('amount'), 2);
+
             $receptionVisit->update([
-                'payment_id' => null,
-                'payment_number' => null,
+                'payment_id' => $firstPayment?->id,
+                'payment_number' => $firstPayment?->payment_number,
+                'payment_splits' => $splits === [] ? null : $this->serializePaymentSplits($splits),
+                'payment_method_id' => $firstMethod?->id,
+                'payment_method_code' => $firstMethod?->code,
+                'payment_method_name_ar' => $firstMethod?->name_ar,
+                'payment_method_name_en' => $firstMethod?->name_en,
             ]);
 
             if ($receptionVisit->invoice_id) {
+                $invoice = $receptionVisit->invoice;
+                $total = round((float) $invoice->total, 2);
                 $receptionVisit->invoice()->update([
-                    'paid' => 0,
-                    'balance' => round((float) $receptionVisit->invoice->total, 2),
-                    'status' => Invoice::STATUS_ISSUED,
+                    'paid' => $paid,
+                    'balance' => max(0, round($total - $paid, 2)),
+                    'status' => $paid + 0.01 >= $total ? Invoice::STATUS_PAID : Invoice::STATUS_PARTIAL,
                 ]);
             }
         });
@@ -1502,56 +1689,6 @@ class ReceptionController extends Controller
             ],
             $splits
         );
-    }
-
-    /**
-     * @return array<int, array{method: PaymentMethod, amount: float}>
-     */
-    private function paymentSplitsForVisit(ReceptionVisit $visit): array
-    {
-        $stored = $visit->payment_splits;
-        if (is_array($stored) && $stored !== []) {
-            $splits = [];
-            foreach ($stored as $row) {
-                $methodId = (int) ($row['payment_method_id'] ?? 0);
-                $amount = round((float) ($row['amount'] ?? 0), 2);
-                if ($methodId <= 0 || $amount <= 0) {
-                    continue;
-                }
-                $splits[] = [
-                    'method' => $this->resolvePaymentMethod($methodId),
-                    'amount' => $amount,
-                ];
-            }
-            if ($splits !== []) {
-                return $splits;
-            }
-        }
-
-        $method = $visit->paymentMethod;
-        if (! $method) {
-            return [];
-        }
-
-        $payments = Payment::query()
-            ->where('invoice_id', $visit->invoice_id)
-            ->where('reference', $visit->receipt_number)
-            ->orderBy('id')
-            ->get();
-
-        if ($payments->isEmpty()) {
-            return [['method' => $method, 'amount' => round((float) $visit->patient_amount, 2)]];
-        }
-
-        return $payments->map(fn (Payment $payment) => [
-            'method' => $this->resolvePaymentMethodByCode($payment->method) ?? $method,
-            'amount' => round((float) $payment->amount, 2),
-        ])->all();
-    }
-
-    private function resolvePaymentMethodByCode(string $code): ?PaymentMethod
-    {
-        return PaymentMethod::query()->where('code', $code)->first();
     }
 
     private function shiftDate(ReceptionShift $shift): string
@@ -1691,14 +1828,43 @@ class ReceptionController extends Controller
         return $policy?->provider;
     }
 
-    private function syncPatientInsurance(Patient $patient, InsuranceProvider $provider): void
+    private function activeInsuranceRelationType(?Patient $patient, ?int $providerId = null): ?string
     {
+        if (! $patient) {
+            return null;
+        }
+
+        return $patient->insurances()
+            ->where('status', 'active')
+            ->when($providerId, fn ($query) => $query->where('insurance_provider_id', $providerId))
+            ->latest('id')
+            ->value('insurance_relation_type');
+    }
+
+    private function syncPatientInsurance(
+        Patient $patient,
+        InsuranceProvider $provider,
+        ?string $policyNumber = null,
+        ?string $guarantorName = null,
+        ?string $relationType = null,
+        ?int $subsidiaryId = null,
+    ): void {
         $exists = $patient->insurances()
             ->where('insurance_provider_id', $provider->id)
             ->where('status', 'active')
             ->exists();
 
         if ($exists) {
+            $patient->insurances()
+                ->where('insurance_provider_id', $provider->id)
+                ->where('status', 'active')
+                ->update([
+                    'policy_number' => $policyNumber ?? 'POL-'.$patient->id,
+                    'guarantor_name' => $guarantorName,
+                    'insurance_relation_type' => $relationType,
+                    'insurance_subsidiary_id' => $subsidiaryId,
+                ]);
+
             return;
         }
 
@@ -1709,22 +1875,86 @@ class ReceptionController extends Controller
 
         $patient->insurances()->create([
             'insurance_provider_id' => $provider->id,
-            'policy_number' => 'POL-'.$patient->id,
+            'policy_number' => $policyNumber ?? 'POL-'.$patient->id,
+            'guarantor_name' => $guarantorName,
+            'insurance_relation_type' => $relationType,
+            'insurance_subsidiary_id' => $subsidiaryId,
             'status' => 'active',
             'valid_from' => today()->toDateString(),
         ]);
     }
 
     /**
+     * Resolve the company share percent for an item category. Falls back to the
+     * provider-level split when no category coverage is configured.
+     */
+    private function insuranceCompanyPercent(?InsuranceProvider $provider, string $category, ?string $relationType = null): float
+    {
+        if (! $provider) {
+            return 0.0;
+        }
+
+        if ($relationType) {
+            $relations = $provider->relationLoaded('relations')
+                ? $provider->relations
+                : $provider->relations()->get();
+            $relation = $relations->first(fn ($item) => $item->relation_type === $relationType || $item->label === $relationType);
+            if ($relation && $relation->company_share_percent !== null) {
+                return min(max((float) $relation->company_share_percent, 0), 100);
+            }
+        }
+
+        $coverages = $provider->relationLoaded('coverages')
+            ? $provider->coverages
+            : $provider->coverages()->get();
+
+        $coverage = $coverages->firstWhere('category', $category);
+        if ($coverage && $coverage->company_share_percent !== null) {
+            return min(max((float) $coverage->company_share_percent, 0), 100);
+        }
+
+        $fallback = $provider->company_share_percent ?? $provider->coverage_percent;
+
+        return min(max((float) $fallback, 0), 100);
+    }
+
+    private function itemInsuranceCategory(ReceptionVisitItem $item): string
+    {
+        return match ($item->type) {
+            ReceptionVisitItem::TYPE_LAB => 'lab',
+            ReceptionVisitItem::TYPE_RADIOLOGY => 'radiology',
+            default => 'service',
+        };
+    }
+
+    /**
      * @return array{0: float, 1: float} patient share, company share
      */
-    private function insuranceSplit(?InsuranceProvider $provider, float $gross): array
+    private function insuranceSplit(?InsuranceProvider $provider, float $gross, string $category = 'service', ?string $relationType = null): array
     {
-        $coverage = $provider ? min(max((float) $provider->coverage_percent, 0), 100) : 0;
-        $companyAmount = round($gross * $coverage / 100, 2);
+        $companyPercent = $this->insuranceCompanyPercent($provider, $category, $relationType);
+        $companyAmount = round($gross * $companyPercent / 100, 2);
         $patientAmount = round($gross - $companyAmount, 2);
 
         return [$patientAmount, $companyAmount];
+    }
+
+    /**
+     * Company share total for a set of items, honouring per-category coverages.
+     */
+    private function insuranceCompanyTotal(?InsuranceProvider $provider, Collection $items, float $net, ?string $relationType = null): float
+    {
+        if (! $provider || $net <= 0) {
+            return 0.0;
+        }
+
+        $total = 0.0;
+        foreach ($items as $item) {
+            $percent = $this->insuranceCompanyPercent($provider, $this->itemInsuranceCategory($item), $relationType);
+            $total += round((float) $item->net_price * $percent / 100, 2);
+        }
+
+        return round(min($total, $net), 2);
     }
 
     private function createClaim(
@@ -1891,7 +2121,7 @@ class ReceptionController extends Controller
      * @param  Collection<int, ReceptionVisitItem>  $items
      * @return array<int, array{patient: float, company: float}>
      */
-    private function allocateItemShares(Collection $items, float $patientTotal, float $companyTotal): array
+    private function allocateItemShares(Collection $items, float $patientTotal, float $companyTotal, ?InsuranceProvider $provider = null, ?string $relationType = null): array
     {
         $net = round((float) $items->sum(fn ($item) => (float) $item->net_price), 2);
         $rate = $net > 0 ? $companyTotal / $net : 0;
@@ -1901,9 +2131,16 @@ class ReceptionController extends Controller
 
         foreach ($items as $item) {
             $itemNet = round((float) $item->net_price, 2);
-            $company = $item->id === $lastId
-                ? round($companyTotal - $companyUsed, 2)
-                : round($itemNet * $rate, 2);
+            if ($provider) {
+                $percent = $this->insuranceCompanyPercent($provider, $this->itemInsuranceCategory($item), $relationType);
+                $company = $item->id === $lastId
+                    ? round($companyTotal - $companyUsed, 2)
+                    : round($itemNet * $percent / 100, 2);
+            } else {
+                $company = $item->id === $lastId
+                    ? round($companyTotal - $companyUsed, 2)
+                    : round($itemNet * $rate, 2);
+            }
             $company = max(0, min($itemNet, $company));
             $companyUsed = round($companyUsed + $company, 2);
 
@@ -1950,13 +2187,14 @@ class ReceptionController extends Controller
     {
         $items = $visit->items()->get();
         $provider = $visit->insuranceProvider;
-        $splits = $this->paymentSplitsForVisit($visit);
 
         $gross = round((float) $items->sum(fn ($item) => (float) $item->price), 2);
         $discount = round((float) $items->sum(fn ($item) => (float) $item->discount_amount), 2);
         $net = round($gross - $discount, 2);
-        [$patientAmount, $companyAmount] = $this->insuranceSplit($provider, $net);
-        $shares = $this->allocateItemShares($items, $patientAmount, $companyAmount);
+        $relationType = $this->activeInsuranceRelationType($visit->patient, $provider?->id);
+        $companyAmount = $this->insuranceCompanyTotal($provider, $items, $net, $relationType);
+        $patientAmount = round($net - $companyAmount, 2);
+        $shares = $this->allocateItemShares($items, $patientAmount, $companyAmount, $provider, $relationType);
 
         foreach ($items as $item) {
             $item->update([
@@ -1973,66 +2211,96 @@ class ReceptionController extends Controller
             'discount_amount' => $discount,
         ]);
 
-        $paymentQuery = Payment::query()
+        $payments = Payment::query()
             ->where('reference', $visit->receipt_number)
-            ->when($visit->invoice_id, fn ($query) => $query->where('invoice_id', $visit->invoice_id));
-        if ($patientAmount <= 0 || $splits === []) {
-            $paymentQuery->delete();
+            ->when($visit->invoice_id, fn ($query) => $query->where('invoice_id', $visit->invoice_id))
+            ->orderBy('id')
+            ->get();
+
+        // Keep item-linked payments in sync with the recomputed patient shares
+        // (for example when a discount is applied after the item was paid).
+        foreach ($items as $item) {
+            $linked = $payments
+                ->where('reception_visit_item_id', $item->id)
+                ->values();
+
+            if ($linked->isEmpty()) {
+                if ((float) $item->paid_amount > (float) $item->patient_amount + 0.01) {
+                    $item->update(['paid_amount' => (float) $item->patient_amount]);
+                }
+
+                continue;
+            }
+
+            $paid = round((float) $linked->sum('amount'), 2);
+            $target = round(min($paid, (float) $item->patient_amount), 2);
+            $excess = round($paid - $target, 2);
+
+            if ($excess > 0.01) {
+                foreach ($linked->reverse() as $payment) {
+                    if ($excess <= 0.01) {
+                        break;
+                    }
+
+                    $amount = round((float) $payment->amount, 2);
+                    $take = min($excess, $amount);
+                    $newAmount = round($amount - $take, 2);
+
+                    if ($newAmount <= 0.01) {
+                        $payment->delete();
+                    } else {
+                        $payment->update(['amount' => $newAmount]);
+                    }
+
+                    $excess = round($excess - $take, 2);
+                }
+            }
+
+            if (abs((float) $item->paid_amount - $target) > 0.01) {
+                $item->update(['paid_amount' => $target]);
+            }
+        }
+
+        $payments = Payment::query()
+            ->where('reference', $visit->receipt_number)
+            ->when($visit->invoice_id, fn ($query) => $query->where('invoice_id', $visit->invoice_id))
+            ->orderBy('id')
+            ->get();
+        $paidTotal = round((float) $payments->sum('amount'), 2);
+
+        $methodMap = $payments->isNotEmpty()
+            ? PaymentMethod::query()->whereIn('code', $payments->pluck('method')->unique()->all())->get()->keyBy('code')
+            : collect();
+
+        $collectedSplits = [];
+        foreach ($payments->groupBy('method') as $code => $rows) {
+            $method = $methodMap->get($code);
+            if (! $method) {
+                continue;
+            }
+            $collectedSplits[] = [
+                'method' => $method,
+                'amount' => round((float) $rows->sum('amount'), 2),
+            ];
+        }
+
+        if ($collectedSplits === []) {
             $visit->update([
                 'payment_id' => null,
                 'payment_number' => null,
                 'payment_splits' => null,
                 'payment_method_id' => null,
                 'payment_method_code' => null,
+                'payment_method_name_ar' => null,
+                'payment_method_name_en' => null,
             ]);
         } else {
-            $payments = $paymentQuery->orderBy('id')->get();
-            $oldTotal = round(array_sum(array_column($splits, 'amount')), 2);
-            $count = count($splits);
-            $running = 0.0;
-
-            foreach ($splits as $index => $split) {
-                $amount = $index === $count - 1
-                    ? round($patientAmount - $running, 2)
-                    : round($patientAmount * ($oldTotal > 0 ? $split['amount'] / $oldTotal : 1 / $count), 2);
-                $amount = max(0, $amount);
-                $splits[$index]['amount'] = $amount;
-                $running = round($running + $amount, 2);
-            }
-
-            foreach ($payments as $index => $payment) {
-                if (! isset($splits[$index])) {
-                    $payment->delete();
-
-                    continue;
-                }
-                $payment->update([
-                    'method' => $splits[$index]['method']->code,
-                    'amount' => $splits[$index]['amount'],
-                ]);
-            }
-
-            if ($payments->count() < count($splits)) {
-                for ($index = $payments->count(); $index < count($splits); $index++) {
-                    $payments->push(Payment::create([
-                        'invoice_id' => $visit->invoice_id,
-                        'payment_number' => $this->sequences->next('payment', 'PAY', 6),
-                        'method' => $splits[$index]['method']->code,
-                        'amount' => $splits[$index]['amount'],
-                        'reference' => $visit->receipt_number,
-                        'paid_at' => now(),
-                        'collected_by' => $visit->collected_by,
-                        'notes' => 'Reception services and tests',
-                    ]));
-                }
-            }
-
             $firstPayment = $payments->first();
-            $firstMethod = $splits[0]['method'];
+            $firstMethod = $collectedSplits[0]['method'];
             $visit->update([
                 'payment_id' => $firstPayment?->id,
                 'payment_number' => $firstPayment?->payment_number,
-                'payment_splits' => $this->serializePaymentSplits($splits),
+                'payment_splits' => $this->serializePaymentSplits($collectedSplits),
                 'payment_method_id' => $firstMethod->id,
                 'payment_method_code' => $firstMethod->code,
                 'payment_method_name_ar' => $firstMethod->name_ar,
@@ -2040,19 +2308,18 @@ class ReceptionController extends Controller
             ]);
         }
 
-        $hasPaymentRecords = $paymentQuery->exists();
-        $unpaidPatientShare = $patientAmount > 0 && ! $hasPaymentRecords;
+        $unpaidPatientShare = max(0, round($patientAmount - $paidTotal, 2));
 
         if ($visit->invoice_id) {
             $visit->invoice()->update([
                 'subtotal' => $gross,
                 'discount' => $discount,
                 'total' => $net,
-                'paid' => $unpaidPatientShare ? 0 : $patientAmount,
-                'balance' => $unpaidPatientShare ? $net : $companyAmount,
-                'status' => $unpaidPatientShare
-                    ? Invoice::STATUS_ISSUED
-                    : ($companyAmount > 0 ? Invoice::STATUS_PARTIAL : Invoice::STATUS_PAID),
+                'paid' => $paidTotal,
+                'balance' => max(0, round($net - $paidTotal, 2)),
+                'status' => $unpaidPatientShare > 0.01
+                    ? ($paidTotal > 0.01 ? Invoice::STATUS_PARTIAL : Invoice::STATUS_ISSUED)
+                    : ($companyAmount > 0.01 ? Invoice::STATUS_PARTIAL : Invoice::STATUS_PAID),
             ]);
         }
 
@@ -2090,7 +2357,7 @@ class ReceptionController extends Controller
             'posted_by' => $visit->collected_by,
         ]);
 
-        foreach ($splits as $split) {
+        foreach ($collectedSplits as $split) {
             if ($split['amount'] <= 0) {
                 continue;
             }
@@ -2104,10 +2371,10 @@ class ReceptionController extends Controller
             ]);
         }
 
-        if ($splits === [] && $patientAmount > 0) {
+        if ($unpaidPatientShare > 0.01) {
             $entry->lines()->create([
                 'account_id' => $this->resolvePatientReceivableAccount()->id,
-                'debit' => $patientAmount,
+                'debit' => $unpaidPatientShare,
                 'credit' => 0,
                 'description' => 'مدين المريض: '.$visit->patient?->full_name_ar,
                 'reference_type' => 'RECEPTION_VISIT',
@@ -2201,7 +2468,7 @@ class ReceptionController extends Controller
         }
 
         if ($items && $items->isNotEmpty()) {
-            $shares = $this->allocateItemShares($items, $patientAmount, $companyAmount);
+            $shares = $this->allocateItemShares($items, $patientAmount, $companyAmount, $provider);
 
             foreach ($items as $item) {
                 $share = $shares[$item->id];
@@ -2260,7 +2527,7 @@ class ReceptionController extends Controller
     {
         $visit->load([
             'patient:id,mrn,first_name_ar,last_name_ar,first_name_en,last_name_en,gender,age,phone,address',
-            'patient.insurances:id,patient_id,insurance_provider_id,status',
+            'patient.insurances:id,patient_id,insurance_provider_id,status,policy_number,guarantor_name,insurance_relation_type,insurance_subsidiary_id',
             'branch:id,name_ar,name_en',
             'department:id,name_ar,name_en',
             'service:id,code,name_ar,name_en',
@@ -2327,6 +2594,10 @@ class ReceptionController extends Controller
                 'phone' => $patient?->phone,
                 'address' => $patient?->address,
                 'insurance_provider_id' => $activeInsurance?->insurance_provider_id ?? null,
+                'policy_number' => $activeInsurance?->policy_number,
+                'guarantor_name' => $activeInsurance?->guarantor_name,
+                'insurance_relation_type' => $activeInsurance?->insurance_relation_type,
+                'insurance_subsidiary_id' => $activeInsurance?->insurance_subsidiary_id,
             ],
             'patient_name' => $patient?->full_name_ar,
             'department' => [
@@ -2395,6 +2666,7 @@ class ReceptionController extends Controller
             'payments' => $payments->map(fn (Payment $payment) => [
                 'id' => $payment->id,
                 'payment_number' => $payment->payment_number,
+                'reception_visit_item_id' => $payment->reception_visit_item_id,
                 'code' => $payment->method,
                 'name_ar' => $paymentMethodMap->get($payment->method)?->name_ar ?: $payment->method,
                 'name_en' => $paymentMethodMap->get($payment->method)?->name_en,

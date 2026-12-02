@@ -40,6 +40,10 @@ class UpdatePatientRequest extends FormRequest
             'emergency_contact_relation' => ['sometimes', 'nullable', 'string', 'max:30'],
             'notes' => ['sometimes', 'nullable', 'string', 'max:2000'],
             'insurance_provider_id' => ['sometimes', 'nullable', 'integer', 'exists:insurance_providers,id'],
+            'policy_number' => ['sometimes', 'nullable', 'string', 'max:60'],
+            'guarantor_name' => ['sometimes', 'nullable', 'string', 'max:255'],
+            'insurance_relation_type' => ['sometimes', 'nullable', 'string', 'max:120'],
+            'insurance_subsidiary_id' => ['sometimes', 'nullable', 'integer', 'exists:insurance_subsidiaries,id'],
             'status' => ['sometimes', Rule::in(['active', 'inactive', 'deceased'])],
         ];
     }

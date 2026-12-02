@@ -4,17 +4,32 @@ namespace App\Http\Controllers\Api\V1;
 
 use App\Domains\Insurance\Models\InsuranceContract;
 use App\Domains\Insurance\Models\InsuranceContractService;
+use App\Domains\Insurance\Models\InsuranceProvider;
+use App\Domains\Insurance\Models\InsuranceProviderCoverage;
+use App\Domains\Laboratory\Models\LabTest;
+use App\Domains\Pharmacy\Models\Medication;
+use App\Domains\Services\Models\Service;
 use App\Http\Controllers\Controller;
 use App\Support\Http\ApiResponse;
+use App\Support\Sequences\SequenceService;
+use Barryvdh\DomPDF\Facade\Pdf;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Illuminate\Http\Response;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Validation\ValidationException;
 
 class InsuranceContractController extends Controller
 {
+    private const CATEGORIES = ['service', 'lab', 'radiology', 'pharmacy'];
+
+    public function __construct(private readonly SequenceService $sequences) {}
+
     public function index(Request $request): JsonResponse
     {
         $contracts = InsuranceContract::query()
-            ->with('provider:id,name,code')
+            ->with(['provider:id,name,code', 'services'])
+            ->when($request->integer('insurance_provider_id'), fn ($query, $providerId) => $query->where('insurance_provider_id', $providerId))
             ->orderByDesc('created_at')
             ->paginate(min(max($request->integer('per_page', 20), 5), 100));
 
@@ -25,7 +40,7 @@ class InsuranceContractController extends Controller
     {
         $data = $request->validate([
             'insurance_provider_id' => ['required', 'integer', 'exists:insurance_providers,id'],
-            'contract_number' => ['required', 'string', 'max:60', 'unique:insurance_contracts,contract_number'],
+            'contract_number' => ['nullable', 'string', 'max:60', 'unique:insurance_contracts,contract_number'],
             'start_date' => ['nullable', 'date'],
             'end_date' => ['nullable', 'date'],
             'patient_share_percent' => ['nullable', 'numeric', 'min:0', 'max:100'],
@@ -34,9 +49,25 @@ class InsuranceContractController extends Controller
             'status' => ['nullable', 'string', 'max:20'],
         ]);
 
-        $contract = InsuranceContract::create($data);
+        $provider = InsuranceProvider::query()->findOrFail($data['insurance_provider_id']);
+        [$patientShare, $companyShare] = $this->shares(
+            $data,
+            (float) ($provider->patient_share_percent ?? 0),
+            (float) ($provider->company_share_percent ?? 100),
+        );
 
-        return ApiResponse::created($contract->load('provider'), 'Insurance contract created.');
+        $contract = InsuranceContract::create([
+            'insurance_provider_id' => $provider->id,
+            'contract_number' => $data['contract_number'] ?? $this->sequences->next('insurance_contract', 'CNT', 6),
+            'start_date' => $data['start_date'] ?? null,
+            'end_date' => $data['end_date'] ?? null,
+            'patient_share_percent' => $patientShare,
+            'company_share_percent' => $companyShare,
+            'terms' => $data['terms'] ?? null,
+            'status' => $data['status'] ?? 'active',
+        ]);
+
+        return ApiResponse::created($contract->load(['provider', 'services']), 'Insurance contract created.');
     }
 
     public function show(InsuranceContract $contract): JsonResponse
@@ -46,16 +77,249 @@ class InsuranceContractController extends Controller
 
     public function addService(Request $request, InsuranceContract $contract): JsonResponse
     {
+        $item = $this->makeContractItem($request, $contract);
+
+        return ApiResponse::created($item, 'Contract item added.');
+    }
+
+    /**
+     * Add a contract item directly from a provider (creates the contract on demand).
+     */
+    public function addProviderItem(Request $request, InsuranceProvider $provider): JsonResponse
+    {
+        $contract = InsuranceContract::query()
+            ->where('insurance_provider_id', $provider->id)
+            ->where('status', 'active')
+            ->orderBy('id')
+            ->first();
+
+        if (! $contract) {
+            $contract = DB::transaction(fn () => InsuranceContract::create([
+                'insurance_provider_id' => $provider->id,
+                'contract_number' => $this->sequences->next('insurance_contract', 'CNT', 6),
+                'start_date' => now()->toDateString(),
+                'patient_share_percent' => $provider->patient_share_percent ?? 0,
+                'company_share_percent' => $provider->company_share_percent ?? 100,
+                'status' => 'active',
+            ]));
+        }
+
+        $item = $this->makeContractItem($request, $contract);
+
+        return ApiResponse::created($item, 'Contract item added.');
+    }
+
+    /**
+     * Copy an insurance contract (and its covered services) to another
+     * provider, optionally overriding the split percentages or the period.
+     */
+    public function copy(Request $request, InsuranceProvider $provider): JsonResponse
+    {
         $data = $request->validate([
-            'service_code' => ['required', 'string', 'max:60'],
-            'service_name' => ['required', 'string', 'max:255'],
-            'price' => ['required', 'numeric', 'min:0'],
+            'contract_id' => ['required', 'integer', 'exists:insurance_contracts,id'],
+            'category' => ['nullable', 'in:service,lab,radiology,pharmacy'],
+            'patient_share_percent' => ['nullable', 'numeric', 'min:0', 'max:100'],
+            'company_share_percent' => ['nullable', 'numeric', 'min:0', 'max:100'],
+            'status' => ['nullable', 'string', 'max:20'],
+            'start_date' => ['nullable', 'date'],
+            'end_date' => ['nullable', 'date'],
+            'terms' => ['nullable', 'string'],
+        ]);
+
+        $source = InsuranceContract::query()->with('services')->findOrFail((int) $data['contract_id']);
+        $patientShare = isset($data['patient_share_percent'])
+            ? round((float) $data['patient_share_percent'], 2)
+            : (float) ($source->patient_share_percent ?? 0);
+        $companyShare = isset($data['company_share_percent'])
+            ? round((float) $data['company_share_percent'], 2)
+            : (float) ($source->company_share_percent ?? 100);
+
+        $contract = InsuranceContract::create([
+            'insurance_provider_id' => $provider->id,
+            'contract_number' => $this->sequences->next('insurance_contract', 'CNT', 6),
+            'start_date' => $data['start_date'] ?? $source->start_date,
+            'end_date' => $data['end_date'] ?? $source->end_date,
+            'patient_share_percent' => $patientShare,
+            'company_share_percent' => $companyShare,
+            'terms' => $data['terms'] ?? $source->terms,
+            'status' => $data['status'] ?? $source->status ?? 'active',
+        ]);
+
+        foreach ($source->services as $item) {
+            if (! empty($data['category']) && ($item->category ?? 'service') !== $data['category']) {
+                continue;
+            }
+            $contract->services()->create([
+                'category' => $item->category,
+                'item_id' => $item->item_id,
+                'service_code' => $item->service_code,
+                'service_name' => $item->service_name,
+                'price' => $item->price,
+                'patient_share_percent' => $item->patient_share_percent ?? $patientShare,
+                'company_share_percent' => $item->company_share_percent ?? $companyShare,
+            ]);
+        }
+
+        return ApiResponse::created($contract->load(['provider', 'services']), 'Insurance contract copied.');
+    }
+
+    /**
+     * Export an insurance contract (its covered services) as an Excel/CSV file.
+     */
+    public function export(Request $request, InsuranceContract $contract)
+    {
+        $items = $contract->services()->orderBy('id')->get();
+
+        $rows = [
+            ['contract_number', 'category', 'service_code', 'service_name', 'price', 'patient_share_percent', 'company_share_percent'],
+        ];
+        foreach ($items as $item) {
+            $rows[] = [
+                (string) $contract->contract_number,
+                (string) $item->category,
+                (string) ($item->service_code ?? ''),
+                (string) ($item->service_name ?? ''),
+                (string) $item->price,
+                (string) $item->patient_share_percent,
+                (string) $item->company_share_percent,
+            ];
+        }
+
+        $csv = '';
+        foreach ($rows as $row) {
+            $csv .= implode(',', array_map(fn ($value) => '"'.str_replace('"', '""', (string) $value).'"', $row))."\r\n";
+        }
+
+        return response($csv, 200, [
+            'Content-Type' => 'text/csv; charset=UTF-8',
+            'Content-Disposition' => 'attachment; filename="insurance-contract-'.$contract->contract_number.'.csv"',
+        ]);
+    }
+
+    /**
+     * Render (and download) an insurance contract as a PDF file.
+     */
+    public function pdf(InsuranceContract $contract): Response
+    {
+        $html = '<h1>Insurance Contract '.$contract->contract_number.'</h1>';
+        $html .= '<table border="1" cellpadding="4" width="100%">';
+        $html .= '<tr><th>Category</th><th>Service</th><th>Price</th><th>Patient Share</th><th>Company Share</th></tr>';
+        foreach ($contract->services()->orderBy('id')->get() as $service) {
+            $html .= '<tr>';
+            $html .= '<td>'.e((string) $service->category).'</td>';
+            $html .= '<td>'.e((string) ($service->service_name ?? '')).'</td>';
+            $html .= '<td>'.(float) $service->price.'</td>';
+            $html .= '<td>'.(float) $service->patient_share_percent.'</td>';
+            $html .= '<td>'.(float) $service->company_share_percent.'</td>';
+            $html .= '</tr>';
+        }
+        $html .= '</table>';
+
+        return Pdf::loadHTML($html)->download('insurance-contract-'.$contract->contract_number.'.pdf');
+    }
+
+    public function updateService(Request $request, InsuranceContractService $service): JsonResponse
+    {
+        $data = $request->validate([
+            'category' => ['sometimes', 'in:service,lab,radiology,pharmacy'],
+            'item_id' => ['nullable', 'integer'],
+            'service_code' => ['sometimes', 'string', 'max:60'],
+            'service_name' => ['sometimes', 'string', 'max:255'],
+            'price' => ['sometimes', 'numeric', 'min:0'],
             'patient_share_percent' => ['nullable', 'numeric', 'min:0', 'max:100'],
             'company_share_percent' => ['nullable', 'numeric', 'min:0', 'max:100'],
         ]);
 
-        $service = $contract->services()->create($data);
+        $service->update($data);
 
-        return ApiResponse::created($service, 'Contract service added.');
+        return ApiResponse::success($service->fresh(), 'Contract item updated.');
+    }
+
+    public function destroyService(InsuranceContractService $service): JsonResponse
+    {
+        $service->delete();
+
+        return ApiResponse::success(null, 'Contract item deleted.');
+    }
+
+    private function makeContractItem(Request $request, InsuranceContract $contract): InsuranceContractService
+    {
+        $data = $request->validate([
+            'category' => ['required', 'in:service,lab,radiology,pharmacy'],
+            'item_id' => ['nullable', 'integer'],
+            'service_code' => ['nullable', 'string', 'max:60'],
+            'service_name' => ['nullable', 'string', 'max:255'],
+            'price' => ['nullable', 'numeric', 'min:0'],
+            'patient_share_percent' => ['nullable', 'numeric', 'min:0', 'max:100'],
+            'company_share_percent' => ['nullable', 'numeric', 'min:0', 'max:100'],
+        ]);
+
+        $catalog = $this->resolveCatalogItem($data['category'], $data['item_id'] ?? null);
+
+        $name = $data['service_name'] ?? $catalog['name'] ?? null;
+        if (! $name) {
+            throw ValidationException::withMessages([
+                'service_name' => ['Choose a catalog item or enter the item name.'],
+            ]);
+        }
+
+        return $contract->services()->create([
+            'category' => $data['category'],
+            'item_id' => $catalog['id'] ?? ($data['item_id'] ?? null),
+            'service_code' => $data['service_code'] ?? $catalog['code'] ?? '-',
+            'service_name' => $name,
+            'price' => $data['price'] ?? $catalog['price'] ?? 0,
+            'patient_share_percent' => $data['patient_share_percent'] ?? $contract->patient_share_percent,
+            'company_share_percent' => $data['company_share_percent'] ?? $contract->company_share_percent,
+        ]);
+    }
+
+    /**
+     * @return array{id: int, code: string, name: string, price: float}|null
+     */
+    private function resolveCatalogItem(string $category, ?int $itemId): ?array
+    {
+        if (! $itemId) {
+            return null;
+        }
+
+        $model = match ($category) {
+            'service' => Service::query()->find($itemId),
+            'lab' => LabTest::query()->find($itemId),
+            'radiology' => \App\Domains\Radiology\Models\RadiologyStudy::query()->find($itemId),
+            'pharmacy' => Medication::query()->find($itemId),
+            default => null,
+        };
+
+        if (! $model) {
+            throw ValidationException::withMessages([
+                'item_id' => ['The selected catalog item was not found.'],
+            ]);
+        }
+
+        return [
+            'id' => (int) $model->id,
+            'code' => (string) ($model->code ?? '-'),
+            'name' => (string) ($model->name_ar ?? $model->name ?? '-'),
+            'price' => round((float) ($model->price ?? $model->unit_price ?? 0), 2),
+        ];
+    }
+
+    /**
+     * @param  array<string, mixed>  $data
+     * @return array{0: float, 1: float}
+     */
+    private function shares(array $data, float $defaultPatient, float $defaultCompany): array
+    {
+        $patient = round((float) ($data['patient_share_percent'] ?? $defaultPatient), 2);
+        $company = round((float) ($data['company_share_percent'] ?? $defaultCompany), 2);
+
+        if (abs(($patient + $company) - 100) > 0.01) {
+            throw ValidationException::withMessages([
+                'patient_share_percent' => ['Patient share and company share must add up to 100%.'],
+            ]);
+        }
+
+        return [$patient, $company];
     }
 }
