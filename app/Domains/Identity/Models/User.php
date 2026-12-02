@@ -139,6 +139,13 @@ class User extends Authenticatable
      */
     public function permissionNames(): Collection
     {
+        if ($this->isSuperAdmin()) {
+            // Super administrators bypass permission checks at runtime, so the
+            // UI must receive every permission even when a new constant has not
+            // been synced into the permission table yet.
+            return collect(\App\Support\Permissions::all())->unique()->values();
+        }
+
         $this->loadMissing('roles.permissions');
 
         return $this->roles

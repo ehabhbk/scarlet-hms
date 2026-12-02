@@ -68,6 +68,7 @@ class ReportController extends Controller
     public function serviceStats(Request $request): JsonResponse
     {
         [$from, $to, $branchId] = $this->range($request);
+        $serviceId = $request->integer('service_id') ?: null;
 
         $rows = DB::table('reception_visit_items as rvi')
             ->join('reception_visits as rv', 'rv.id', '=', 'rvi.reception_visit_id')
@@ -78,6 +79,7 @@ class ReportController extends Controller
             ->when($branchId, fn ($q) => $q->where('rv.branch_id', $branchId))
             ->when($from, fn ($q) => $q->whereDate('rv.created_at', '>=', $from))
             ->when($to, fn ($q) => $q->whereDate('rv.created_at', '<=', $to))
+            ->when($serviceId, fn ($q) => $q->where('rvi.reference_id', $serviceId))
             ->groupBy('rvi.reference_id', 'rvi.code', 'rvi.name_ar', 'rvi.name_en', 's.category')
             ->selectRaw('rvi.reference_id as id, rvi.code, rvi.name_ar, rvi.name_en, s.category')
             ->selectRaw('COALESCE(SUM(rvi.quantity), COUNT(rvi.id)) as count')

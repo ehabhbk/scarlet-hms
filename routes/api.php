@@ -229,7 +229,7 @@ Route::prefix('v1')->group(function () {
             ->name('api.reception.departments.default-doctor');
 
         Route::get('reception/staff', [ReceptionController::class, 'staff'])
-            ->middleware('permission:reception.view|reception.manage|payments.collect')
+            ->middleware('permission:reception.view|reception.manage|payments.collect|reports.view')
             ->name('api.reception.staff.index');
 
         Route::post('reception/catalog/{type}', [ReceptionController::class, 'storeCatalogItem'])
@@ -495,7 +495,7 @@ Route::prefix('v1')->group(function () {
         |--------------------------------------------------------------------------
         */
         Route::get('lab-tests', [LabTestController::class, 'index'])
-            ->middleware('permission:laboratory.view|reception.view|payments.collect')
+            ->middleware('permission:laboratory.view|reception.view|payments.collect|reports.view')
             ->name('api.lab-tests.index');
         Route::post('lab-tests', [LabTestController::class, 'store'])
             ->middleware('permission:laboratory.manage|settings.manage')
@@ -931,7 +931,7 @@ Route::prefix('v1')->group(function () {
         |--------------------------------------------------------------------------
         */
         Route::get('services', [ServiceController::class, 'index'])
-            ->middleware('permission:settings.manage|reception.view|payments.collect')
+            ->middleware('permission:settings.manage|reception.view|payments.collect|reports.view')
             ->name('api.services.index');
         Route::post('services', [ServiceController::class, 'store'])
             ->middleware('permission:settings.manage')

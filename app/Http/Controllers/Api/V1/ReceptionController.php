@@ -56,6 +56,11 @@ class ReceptionController extends Controller
     {
         $query = ReceptionVisit::query()->with('queueTicket:id,status,number,prefix,queue_date,branch_id,department_id');
 
+        $viewer = $request->user();
+        if ($viewer && ! $viewer->hasPermission(Permissions::RECEPTION_DEPARTMENTS_OVERRIDE)) {
+            $query->whereHas('departmentSession', fn ($session) => $session->where('opened_by', $viewer->id));
+        }
+
         if ($request->filled('date')) {
             $query->whereDate('queue_date', $request->input('date'));
         }
@@ -117,14 +122,16 @@ class ReceptionController extends Controller
     {
         $shift = $this->currentOpenShift($this->branchId($request));
 
-        return ApiResponse::success($shift ? $this->shiftSummary($shift) : null);
+        return ApiResponse::success(
+            $shift ? $this->shiftSummary($shift, $request->user(), $request->boolean('mine')) : null
+        );
     }
 
     public function shiftShow(Request $request, ReceptionShift $shift): JsonResponse
     {
         abort_if($shift->branch_id !== $this->branchId($request), 404);
 
-        return ApiResponse::success($this->shiftSummary($shift));
+        return ApiResponse::success($this->shiftSummary($shift, $request->user(), $request->boolean('mine')));
     }
 
     public function openShift(Request $request): JsonResponse
@@ -454,7 +461,7 @@ class ReceptionController extends Controller
         abort_if(! $shift, 422, 'Open a reception shift before registering patients.');
 
         $department = Department::query()->findOrFail($data['department_id']);
-        $session = $this->requireOpenDepartmentSession($branchId, (int) $department->id, $shift);
+        $session = $this->requireOpenDepartmentSession($branchId, (int) $department->id, $shift, $request->user());
         $service = ! empty($data['service_id']) ? Service::query()->findOrFail($data['service_id']) : null;
         $paymentMethod = ! empty($data['payment_method_id'])
             ? $this->resolvePaymentMethod((int) $data['payment_method_id'])
@@ -1148,7 +1155,7 @@ class ReceptionController extends Controller
         $branchId = $this->branchId($request);
         $shift = $this->currentOpenShift($branchId);
         abort_if(! $shift, 422, 'Open a reception shift before collecting payment.');
-        $this->requireOpenDepartmentSession($branchId, (int) $receptionVisit->department_id, $shift);
+        $this->requireOpenDepartmentSession($branchId, (int) $receptionVisit->department_id, $shift, $request->user());
 
         $items = $receptionVisit->items()->get();
         abort_if($items->isEmpty(), 422, 'This receipt has no assigned items to collect.');
@@ -1489,6 +1496,7 @@ class ReceptionController extends Controller
      */
     public function deleteItem(Request $request, ReceptionVisitItem $item): JsonResponse
     {
+        abort_unless($request->user()?->hasPermission(\App\Support\Permissions::RECEPTION_PAYMENT_DELETE), 403, 'You cannot delete reception items.');
         $visit = $item->visit;
         $this->assertVisitEditable($request, $visit);
 
@@ -2262,11 +2270,25 @@ class ReceptionController extends Controller
 
     private function assertVisitEditable(Request $request, ReceptionVisit $visit): void
     {
+        $user = $request->user();
+
         abort_unless(
-            $request->user()?->hasAnyPermission([Permissions::RECEPTION_MANAGE, Permissions::PAYMENTS_COLLECT]) ?? false,
+            $user?->hasAnyPermission([Permissions::RECEPTION_MANAGE, Permissions::PAYMENTS_COLLECT]) ?? false,
             403,
             'You cannot modify reception charges.'
         );
+
+        // A receptionist can only change visits inside a department they
+        // opened themselves. Supervisors receive the override permission.
+        $session = $visit->departmentSession;
+        if (
+            $user &&
+            $session &&
+            (int) $session->opened_by !== (int) $user->id &&
+            ! $user->hasPermission(Permissions::RECEPTION_DEPARTMENTS_OVERRIDE)
+        ) {
+            abort(403, 'This department is open by another user.');
+        }
 
         abort_if(
             ! $this->visitEditable($visit),
@@ -2665,9 +2687,13 @@ class ReceptionController extends Controller
             ? Payment::query()
                 ->where('invoice_id', $visit->invoice_id)
                 ->where('reference', $visit->receipt_number)
+                ->with('collector:id,name,username')
                 ->orderBy('id')
                 ->get()
             : collect();
+        // When a different user collects the payment, the receipt should name
+        // the actual collector rather than whoever registered the visit.
+        $receiptCollector = $payments->last()?->collector ?: $visit->collector;
         $paymentMethodMap = $payments->isNotEmpty()
             ? PaymentMethod::query()->whereIn('code', $payments->pluck('method')->unique()->all())->get()->keyBy('code')
             : collect();
@@ -2786,13 +2812,18 @@ class ReceptionController extends Controller
                 'name_ar' => $paymentMethodMap->get($payment->method)?->name_ar ?: $payment->method,
                 'name_en' => $paymentMethodMap->get($payment->method)?->name_en,
                 'amount' => $payment->amount,
+                'collector' => $payment->collector ? [
+                    'id' => $payment->collector->id,
+                    'name' => $payment->collector->name,
+                    'username' => $payment->collector->username,
+                ] : null,
             ])->values()->all(),
             'collected_by' => [
-                'id' => $visit->collector?->id,
-                'name' => $visit->collector?->name,
-                'username' => $visit->collector?->username,
+                'id' => $receiptCollector?->id,
+                'name' => $receiptCollector?->name,
+                'username' => $receiptCollector?->username,
             ],
-            'collected_by_name' => $visit->collector?->name ?: $visit->collector?->username ?: '—',
+            'collected_by_name' => $receiptCollector?->name ?: $receiptCollector?->username ?: '—',
             'notes' => $visit->notes,
             'created_at' => $visit->created_at?->toIso8601String(),
         ];
@@ -2861,24 +2892,33 @@ class ReceptionController extends Controller
         ];
     }
 
-    private function shiftSummary(ReceptionShift $shift): array
+    private function shiftSummary(ReceptionShift $shift, $viewer = null, bool $mine = false): array
     {
         $shift->loadMissing(['opener:id,name,username', 'closer:id,name,username', 'branch:id,name_ar,name_en']);
         $shift->loadCount(['visits', 'departmentSessions']);
 
+        $seeAll = ! $mine || ! $viewer || $viewer->hasPermission(Permissions::RECEPTION_DEPARTMENTS_OVERRIDE);
+
         $openDepartments = $shift->departmentSessions()
             ->where('status', ReceptionDepartmentSession::STATUS_OPEN)
+            ->when(! $seeAll, fn ($query) => $query->where('opened_by', $viewer->id))
             ->with('department:id,name_ar,name_en', 'opener:id,name,username', 'doctor:id,name,username', 'nurse:id,name,username')
             ->orderBy('id')
             ->get();
 
-        $visits = $shift->visits()->with([
+        $visitsQuery = $shift->visits()->with([
             'paymentMethod:id,code,name_ar,name_en',
             'collector:id,name,username',
             'department:id,name_ar,name_en',
             'insuranceProvider:id,code,name',
             'items',
-        ])->orderBy('id')->get();
+        ]);
+
+        if (! $seeAll) {
+            $visitsQuery->whereHas('departmentSession', fn ($query) => $query->where('opened_by', $viewer->id));
+        }
+
+        $visits = $visitsQuery->orderBy('id')->get();
 
         $paymentRows = Payment::query()
             ->whereIn('invoice_id', $visits->pluck('invoice_id')->filter()->unique()->all())
@@ -2930,10 +2970,7 @@ class ReceptionController extends Controller
             $visitPayments = ($visit->invoice_id ? $paymentRows->get($visit->invoice_id, collect()) : collect())
                 ->where('reference', $visit->receipt_number)
                 ->values();
-            $visitCollected = round((float) Payment::query()
-                ->where('reference', $visit->receipt_number)
-                ->when($visit->invoice_id, fn ($query) => $query->where('invoice_id', $visit->invoice_id))
-                ->sum('amount'), 2);
+            $visitCollected = round((float) $visitPayments->sum('amount'), 2);
             $visitOutstanding = round(max(0, $patientAmount - $visitCollected), 2);
 
             $patientTotal += $patientAmount;

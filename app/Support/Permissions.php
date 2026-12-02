@@ -417,7 +417,7 @@ class Permissions
             self::RECEPTION_SHIFT_MANAGE => ['ar' => 'فتح وإغلاق الوردية', 'en' => 'Open and close reception shift'],
             self::RECEPTION_DISCOUNT => ['ar' => 'تطبيق خصم على الخدمات والفحوصات', 'en' => 'Apply discount to services and tests'],
             self::RECEPTION_DEPARTMENTS_OVERRIDE => ['ar' => 'عرض وتعديل كل الأقسام المفتوحة في الاستقبال', 'en' => 'View and edit all open reception departments'],
-            self::RECEPTION_PAYMENT_DELETE => ['ar' => 'حذف سداد خدمة/إيصال', 'en' => 'Delete service payment/receipt collection'],
+            self::RECEPTION_PAYMENT_DELETE => ['ar' => 'حذف خدمة/فحص أو سداد في الاستقبال', 'en' => 'Delete a reception service/test or payment'],
             self::ENCOUNTERS_VIEW => ['ar' => 'عرض الزيارات', 'en' => 'View encounters'],
             self::ENCOUNTERS_CREATE => ['ar' => 'بدء زيارة', 'en' => 'Start encounter'],
             self::ENCOUNTERS_UPDATE => ['ar' => 'تعديل الزيارة', 'en' => 'Update encounter'],
