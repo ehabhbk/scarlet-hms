@@ -79,10 +79,11 @@ class PatientController extends Controller
     public function store(StorePatientRequest $request): JsonResponse
     {
         $insuranceProviderId = $request->integer('insurance_provider_id') ?: null;
+        $insuranceClassId = $request->integer('insurance_class_id') ?: null;
 
         try {
             $patient = $this->patientService->register(
-                $request->safe()->except(['ignore_duplicates', 'registration_branch_id', 'insurance_provider_id']),
+                $request->safe()->except(['ignore_duplicates', 'registration_branch_id', 'insurance_provider_id', 'insurance_class_id']),
                 $request->user(),
                 $request->integer('registration_branch_id') ?: null,
                 $request->boolean('ignore_duplicates')
@@ -97,7 +98,15 @@ class PatientController extends Controller
         }
 
         if ($insuranceProviderId) {
-            $this->syncPatientInsurance($patient, $insuranceProviderId);
+            $this->syncPatientInsurance(
+                $patient,
+                $insuranceProviderId,
+                null,
+                null,
+                null,
+                null,
+                $insuranceClassId,
+            );
         }
 
         return ApiResponse::created(new PatientResource($patient), __('patients.registered'));
@@ -145,16 +154,19 @@ class PatientController extends Controller
         $guarantorName = $data['guarantor_name'] ?? null;
         $relationType = $data['insurance_relation_type'] ?? null;
         $subsidiaryId = $data['insurance_subsidiary_id'] ?? null;
+        $classId = $data['insurance_class_id'] ?? null;
         $hasPolicy = array_key_exists('policy_number', $data);
         $hasGuarantor = array_key_exists('guarantor_name', $data);
         $hasRelation = array_key_exists('insurance_relation_type', $data);
         $hasSubsidiary = array_key_exists('insurance_subsidiary_id', $data);
+        $hasClass = array_key_exists('insurance_class_id', $data);
         unset(
             $data['insurance_provider_id'],
             $data['policy_number'],
             $data['guarantor_name'],
             $data['insurance_relation_type'],
             $data['insurance_subsidiary_id'],
+            $data['insurance_class_id'],
         );
 
         $patient = $this->patientService->update(
@@ -172,10 +184,12 @@ class PatientController extends Controller
                     $guarantorName,
                     $relationType,
                     $subsidiaryId,
+                    $classId,
                     $hasPolicy,
                     $hasGuarantor,
                     $hasRelation,
                     $hasSubsidiary,
+                    $hasClass,
                 );
             } else {
                 $patient->insurances()->where('status', 'active')->delete();
@@ -192,10 +206,12 @@ class PatientController extends Controller
         ?string $guarantorName = null,
         ?string $relationType = null,
         ?int $subsidiaryId = null,
+        ?int $classId = null,
         bool $hasPolicy = false,
         bool $hasGuarantor = false,
         bool $hasRelation = false,
         bool $hasSubsidiary = false,
+        bool $hasClass = false,
     ): void {
         $active = $patient->insurances()
             ->where('status', 'active')
@@ -208,6 +224,7 @@ class PatientController extends Controller
                 'guarantor_name' => $hasGuarantor ? $guarantorName : $active->guarantor_name,
                 'insurance_relation_type' => $hasRelation ? $relationType : $active->insurance_relation_type,
                 'insurance_subsidiary_id' => $hasSubsidiary ? $subsidiaryId : $active->insurance_subsidiary_id,
+                'insurance_class_id' => $hasClass ? $classId : $active->insurance_class_id,
             ]);
 
             return;
@@ -228,6 +245,7 @@ class PatientController extends Controller
                 'guarantor_name' => $guarantorName,
                 'insurance_relation_type' => $relationType,
                 'insurance_subsidiary_id' => $subsidiaryId,
+                'insurance_class_id' => $classId,
                 'valid_from' => today()->toDateString(),
             ]
         );

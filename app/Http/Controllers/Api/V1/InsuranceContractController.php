@@ -157,10 +157,85 @@ class InsuranceContractController extends Controller
                 'price' => $item->price,
                 'patient_share_percent' => $item->patient_share_percent ?? $patientShare,
                 'company_share_percent' => $item->company_share_percent ?? $companyShare,
+                'requires_approval' => (bool) ($item->requires_approval ?? false),
             ]);
         }
 
         return ApiResponse::created($contract->load(['provider', 'services']), 'Insurance contract copied.');
+    }
+
+    /**
+     * Import every catalog item for a category into the provider contract so the
+     * officer can adjust price, shares and approval per item afterwards.
+     */
+    public function import(Request $request, InsuranceProvider $provider): JsonResponse
+    {
+        $data = $request->validate([
+            'category' => ['required', 'in:service,lab,radiology,pharmacy'],
+            'patient_share_percent' => ['nullable', 'numeric', 'min:0', 'max:100'],
+            'company_share_percent' => ['nullable', 'numeric', 'min:0', 'max:100'],
+            'requires_approval' => ['nullable', 'boolean'],
+            'replace_existing' => ['nullable', 'boolean'],
+        ]);
+
+        $contract = DB::transaction(function () use ($provider, $data) {
+            $contract = InsuranceContract::query()
+                ->where('insurance_provider_id', $provider->id)
+                ->where('status', 'active')
+                ->orderBy('id')
+                ->first();
+
+            if (! $contract) {
+                $contract = InsuranceContract::create([
+                    'insurance_provider_id' => $provider->id,
+                    'contract_number' => $this->sequences->next('insurance_contract', 'CNT', 6),
+                    'start_date' => now()->toDateString(),
+                    'patient_share_percent' => $provider->patient_share_percent ?? 0,
+                    'company_share_percent' => $provider->company_share_percent ?? 100,
+                    'status' => 'active',
+                ]);
+            }
+
+            $patientShare = isset($data['patient_share_percent'])
+                ? round((float) $data['patient_share_percent'], 2)
+                : round((float) ($contract->patient_share_percent ?? $provider->patient_share_percent ?? 0), 2);
+            $companyShare = isset($data['company_share_percent'])
+                ? round((float) $data['company_share_percent'], 2)
+                : round((float) ($contract->company_share_percent ?? $provider->company_share_percent ?? 100), 2);
+
+            if (abs(($patientShare + $companyShare) - 100) > 0.01) {
+                throw ValidationException::withMessages([
+                    'company_share_percent' => ['Patient share and company share must add up to 100%.'],
+                ]);
+            }
+
+            $category = $data['category'];
+            if (! empty($data['replace_existing'])) {
+                $contract->services()->where('category', $category)->delete();
+            }
+
+            $catalog = $this->catalogItems($category);
+            foreach ($catalog as $item) {
+                $contract->services()->updateOrCreate(
+                    ['category' => $category, 'item_id' => $item['id']],
+                    [
+                        'service_code' => $item['code'],
+                        'service_name' => $item['name'],
+                        'price' => $item['price'],
+                        'patient_share_percent' => $patientShare,
+                        'company_share_percent' => $companyShare,
+                        'requires_approval' => (bool) ($data['requires_approval'] ?? false),
+                    ],
+                );
+            }
+
+            return $contract;
+        });
+
+        return ApiResponse::success(
+            $contract->fresh()->load(['provider', 'services']),
+            'Contract catalog imported.'
+        );
     }
 
     /**
@@ -171,7 +246,7 @@ class InsuranceContractController extends Controller
         $items = $contract->services()->orderBy('id')->get();
 
         $rows = [
-            ['contract_number', 'category', 'service_code', 'service_name', 'price', 'patient_share_percent', 'company_share_percent'],
+            ['contract_number', 'category', 'service_code', 'service_name', 'price', 'patient_share_percent', 'company_share_percent', 'requires_approval'],
         ];
         foreach ($items as $item) {
             $rows[] = [
@@ -182,6 +257,7 @@ class InsuranceContractController extends Controller
                 (string) $item->price,
                 (string) $item->patient_share_percent,
                 (string) $item->company_share_percent,
+                $item->requires_approval ? '1' : '0',
             ];
         }
 
@@ -203,7 +279,7 @@ class InsuranceContractController extends Controller
     {
         $html = '<h1>Insurance Contract '.$contract->contract_number.'</h1>';
         $html .= '<table border="1" cellpadding="4" width="100%">';
-        $html .= '<tr><th>Category</th><th>Service</th><th>Price</th><th>Patient Share</th><th>Company Share</th></tr>';
+        $html .= '<tr><th>Category</th><th>Service</th><th>Price</th><th>Patient Share</th><th>Company Share</th><th>Approval</th></tr>';
         foreach ($contract->services()->orderBy('id')->get() as $service) {
             $html .= '<tr>';
             $html .= '<td>'.e((string) $service->category).'</td>';
@@ -211,6 +287,7 @@ class InsuranceContractController extends Controller
             $html .= '<td>'.(float) $service->price.'</td>';
             $html .= '<td>'.(float) $service->patient_share_percent.'</td>';
             $html .= '<td>'.(float) $service->company_share_percent.'</td>';
+            $html .= '<td>'.($service->requires_approval ? 'Yes' : 'No').'</td>';
             $html .= '</tr>';
         }
         $html .= '</table>';
@@ -228,7 +305,15 @@ class InsuranceContractController extends Controller
             'price' => ['sometimes', 'numeric', 'min:0'],
             'patient_share_percent' => ['nullable', 'numeric', 'min:0', 'max:100'],
             'company_share_percent' => ['nullable', 'numeric', 'min:0', 'max:100'],
+            'requires_approval' => ['sometimes', 'boolean'],
         ]);
+
+        if (array_key_exists('patient_share_percent', $data) && array_key_exists('company_share_percent', $data)
+            && abs(((float) $data['patient_share_percent'] + (float) $data['company_share_percent']) - 100) > 0.01) {
+            throw ValidationException::withMessages([
+                'company_share_percent' => ['Patient share and company share must add up to 100%.'],
+            ]);
+        }
 
         $service->update($data);
 
@@ -252,6 +337,7 @@ class InsuranceContractController extends Controller
             'price' => ['nullable', 'numeric', 'min:0'],
             'patient_share_percent' => ['nullable', 'numeric', 'min:0', 'max:100'],
             'company_share_percent' => ['nullable', 'numeric', 'min:0', 'max:100'],
+            'requires_approval' => ['nullable', 'boolean'],
         ]);
 
         $catalog = $this->resolveCatalogItem($data['category'], $data['item_id'] ?? null);
@@ -271,7 +357,35 @@ class InsuranceContractController extends Controller
             'price' => $data['price'] ?? $catalog['price'] ?? 0,
             'patient_share_percent' => $data['patient_share_percent'] ?? $contract->patient_share_percent,
             'company_share_percent' => $data['company_share_percent'] ?? $contract->company_share_percent,
+            'requires_approval' => (bool) ($data['requires_approval'] ?? false),
         ]);
+    }
+
+    /**
+     * @return array<int, array{id: int, code: string, name: string, price: float}>
+     */
+    private function catalogItems(string $category): array
+    {
+        $models = match ($category) {
+            'service' => Service::query()->where('is_active', true)->orderBy('name_ar')->get(),
+            'lab' => LabTest::query()->where('is_active', true)->orderBy('name_ar')->get(),
+            'radiology' => \App\Domains\Radiology\Models\RadiologyStudy::query()->where('is_active', true)->orderBy('name_ar')->get(),
+            'pharmacy' => Medication::query()->where('is_active', true)->orderBy('name_ar')->get(),
+            default => collect(),
+        };
+
+        return $models->map(function ($model) use ($category) {
+            $price = $category === 'pharmacy'
+                ? ($model->unit_price ?? 0)
+                : ($model->price ?? 0);
+
+            return [
+                'id' => (int) $model->id,
+                'code' => (string) ($model->code ?? '-'),
+                'name' => (string) ($model->name_ar ?? $model->name ?? '-'),
+                'price' => round((float) $price, 2),
+            ];
+        })->values()->all();
     }
 
     /**

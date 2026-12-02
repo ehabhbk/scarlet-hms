@@ -43,6 +43,11 @@ class InsuranceProvider extends Model
         return $this->hasMany(InsuranceProviderCoverage::class);
     }
 
+    public function classes(): HasMany
+    {
+        return $this->hasMany(InsuranceProviderClass::class);
+    }
+
     public function claims(): HasMany
     {
         return $this->hasMany(InsuranceClaim::class);

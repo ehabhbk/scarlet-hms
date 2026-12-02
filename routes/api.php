@@ -418,6 +418,9 @@ Route::prefix('v1')->group(function () {
         Route::post('insurance-providers/{provider}/contracts/copy', [InsuranceContractController::class, 'copy'])
             ->middleware('permission:insurance.manage')
             ->name('api.insurance-providers.contracts.copy');
+        Route::post('insurance-providers/{provider}/contracts/import', [InsuranceContractController::class, 'import'])
+            ->middleware('permission:insurance.manage')
+            ->name('api.insurance-providers.contracts.import');
         Route::get('insurance-contracts/{contract}/export', [InsuranceContractController::class, 'export'])
             ->middleware('permission:insurance.view')
             ->name('api.insurance-contracts.export');
@@ -440,6 +443,19 @@ Route::prefix('v1')->group(function () {
         Route::delete('insurance-providers/{provider}/coverages/{coverage}', [InsuranceProviderController::class, 'destroyCoverage'])
             ->middleware('permission:insurance.manage')
             ->name('api.insurance-providers.coverages.destroy');
+
+        Route::get('insurance-providers/{provider}/classes', [InsuranceProviderController::class, 'indexClasses'])
+            ->middleware('permission:insurance.view')
+            ->name('api.insurance-providers.classes.index');
+        Route::post('insurance-providers/{provider}/classes', [InsuranceProviderController::class, 'storeClass'])
+            ->middleware('permission:insurance.manage')
+            ->name('api.insurance-providers.classes.store');
+        Route::match(['put', 'patch'], 'insurance-providers/{provider}/classes/{class}', [InsuranceProviderController::class, 'updateClass'])
+            ->middleware('permission:insurance.manage')
+            ->name('api.insurance-providers.classes.update');
+        Route::delete('insurance-providers/{provider}/classes/{class}', [InsuranceProviderController::class, 'destroyClass'])
+            ->middleware('permission:insurance.manage')
+            ->name('api.insurance-providers.classes.destroy');
 
         Route::get('patient-insurances', [PatientInsuranceController::class, 'index'])
             ->middleware('permission:insurance.view')

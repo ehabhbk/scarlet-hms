@@ -11,7 +11,7 @@ class PatientInsurance extends Model
     protected $fillable = [
         'patient_id', 'insurance_provider_id', 'policy_number',
         'guarantor_name', 'insurance_relation_type', 'insurance_subsidiary_id',
-        'valid_from', 'valid_to', 'status',
+        'insurance_class_id', 'valid_from', 'valid_to', 'status',
     ];
 
     protected function casts(): array
@@ -35,5 +35,10 @@ class PatientInsurance extends Model
     public function subsidiary(): BelongsTo
     {
         return $this->belongsTo(InsuranceSubsidiary::class, 'insurance_subsidiary_id');
+    }
+
+    public function insuranceClass(): BelongsTo
+    {
+        return $this->belongsTo(InsuranceProviderClass::class, 'insurance_class_id');
     }
 }

@@ -15,6 +15,7 @@ use App\Domains\Identity\Models\Department;
 use App\Domains\Identity\Models\User;
 use App\Domains\Insurance\Models\InsuranceClaim;
 use App\Domains\Insurance\Models\InsuranceProvider;
+use App\Domains\Insurance\Models\InsuranceProviderClass;
 use App\Domains\Insurance\Models\PatientInsurance;
 use App\Domains\Laboratory\Models\LabOrder;
 use App\Domains\Laboratory\Models\LabOrderItem;
@@ -424,6 +425,7 @@ class ReceptionController extends Controller
             'guarantor_name' => ['nullable', 'string', 'max:255'],
             'insurance_relation_type' => ['nullable', 'string', 'max:120'],
             'insurance_subsidiary_id' => ['nullable', 'integer', 'exists:insurance_subsidiaries,id'],
+            'insurance_class_id' => ['nullable', 'integer', 'exists:insurance_provider_classes,id'],
             'department_id' => ['required', 'integer', 'exists:departments,id'],
             'service_id' => ['nullable', 'integer', Rule::exists('services', 'id')->where('is_active', true)],
             'doctor_id' => ['nullable', 'integer', Rule::exists('users', 'id')->where('is_active', true)],
@@ -452,9 +454,12 @@ class ReceptionController extends Controller
             : null;
         $provider = $this->resolveInsuranceProvider($data['insurance_provider_id'] ?? null, $patient);
         $relationType = $data['insurance_relation_type'] ?? $this->activeInsuranceRelationType($patient, $provider?->id);
+        $classId = ! empty($data['insurance_class_id'])
+            ? (int) $data['insurance_class_id']
+            : $this->activeInsuranceClassId($patient, $provider?->id);
 
         $gross = $service ? round((float) $service->price, 2) : 0;
-        [$patientAmount, $companyAmount] = $this->insuranceSplit($provider, $gross, 'service', $relationType);
+        [$patientAmount, $companyAmount] = $this->insuranceSplit($provider, $gross, 'service', $relationType, $classId);
 
         if ($patientAmount > 0 && ! $paymentMethod) {
             throw ValidationException::withMessages([
@@ -469,7 +474,7 @@ class ReceptionController extends Controller
         $visit = DB::transaction(function () use (
             $data, $actor, $branchId, $shift, $session, $department, $service, $paymentMethod,
             $revenueAccount, $provider, $gross, $patientAmount, $companyAmount,
-            $queueDate, $receiptNumber, $registrationNumber, $relationType
+            $queueDate, $receiptNumber, $registrationNumber, $relationType, $classId
         ) {
             $patient = ! empty($data['patient_id'])
                 ? Patient::query()->findOrFail($data['patient_id'])
@@ -483,6 +488,7 @@ class ReceptionController extends Controller
                     $data['guarantor_name'] ?? null,
                     $relationType,
                     ! empty($data['insurance_subsidiary_id']) ? (int) $data['insurance_subsidiary_id'] : null,
+                    $classId,
                 );
             }
 
@@ -768,6 +774,7 @@ class ReceptionController extends Controller
             $receptionVisit->patient
         );
         $relationType = $this->activeInsuranceRelationType($receptionVisit->patient, $provider?->id);
+        $classId = $this->activeInsuranceClassId($receptionVisit->patient, $provider?->id);
         $labAccount = $labIds !== [] ? $this->resolveRevenueAccount(null, '4030') : null;
         $radiologyAccount = $radiologyIds !== [] ? $this->resolveRevenueAccount(null, '4040') : null;
 
@@ -884,7 +891,7 @@ class ReceptionController extends Controller
                 ReceptionVisitItem::TYPE_RADIOLOGY => 'radiology',
                 default => 'service',
             };
-            $companyAmount += round((float) $line['net_price'] * $this->insuranceCompanyPercent($provider, $category, $relationType) / 100, 2);
+            $companyAmount += round((float) $line['net_price'] * $this->insuranceCompanyPercent($provider, $category, $relationType, $classId) / 100, 2);
         }
         $companyAmount = round(min($companyAmount, $net), 2);
         $patientAmount = round($net - $companyAmount, 2);
@@ -922,7 +929,7 @@ class ReceptionController extends Controller
         $visit = DB::transaction(function () use (
             $receptionVisit, $data, $actor, $shift, $session, $assignOnly, $paymentMethod, $paymentSplits, $provider,
             $lines, $credits, $gross, $discountTotal, $net, $patientAmount, $companyAmount,
-            $receiptNumber, $registrationNumber, $labTests, $studies, $relationType
+            $receiptNumber, $registrationNumber, $labTests, $studies, $relationType, $classId
         ) {
             foreach ($lines as &$line) {
                 if ($line['lab_test_id']) {
@@ -1072,7 +1079,7 @@ class ReceptionController extends Controller
             }
 
             $items = collect($createdItems);
-            $shares = $this->allocateItemShares($items, $patientAmount, $companyAmount, $provider, $relationType);
+            $shares = $this->allocateItemShares($items, $patientAmount, $companyAmount, $provider, $relationType, $classId);
             foreach ($items as $item) {
                 $item->update([
                     'patient_amount' => $shares[$item->id]['patient'],
@@ -1378,7 +1385,14 @@ class ReceptionController extends Controller
             'nurse_ids.*' => ['integer', Rule::exists('users', 'id')->where('is_active', true)],
             'discount_type' => ['nullable', Rule::in(['percent', 'amount'])],
             'discount_value' => ['nullable', 'numeric', 'min:0'],
+            'quantity' => ['sometimes', 'integer', 'min:1'],
         ]);
+
+        if (array_key_exists('quantity', $data) && $item->type === ReceptionVisitItem::TYPE_LAB) {
+            throw ValidationException::withMessages([
+                'quantity' => ['Laboratory test quantity cannot be changed.'],
+            ]);
+        }
 
         if (array_key_exists('discount_type', $data) || array_key_exists('discount_value', $data)) {
             abort_unless($request->user()->hasPermission(Permissions::RECEPTION_DISCOUNT), 403, 'You do not have permission to apply discounts.');
@@ -1401,9 +1415,19 @@ class ReceptionController extends Controller
             }
         }
 
+        if (array_key_exists('quantity', $data)) {
+            $oldQuantity = max(1, (int) $item->quantity);
+            $newQuantity = max(1, (int) $data['quantity']);
+            $unitPrice = round((float) $item->price / $oldQuantity, 2);
+
+            $updates['quantity'] = $newQuantity;
+            $updates['price'] = round($unitPrice * $newQuantity, 2);
+        }
+
         if (array_key_exists('discount_type', $data) || array_key_exists('discount_value', $data)) {
             $type = $data['discount_type'] ?? $item->discount_type ?? 'percent';
             $value = round((float) ($data['discount_value'] ?? $item->discount_value ?? 0), 2);
+            $gross = (float) ($updates['price'] ?? $item->price);
 
             if ($type === 'percent' && $value > 100) {
                 throw ValidationException::withMessages([
@@ -1411,14 +1435,22 @@ class ReceptionController extends Controller
                 ]);
             }
 
-            $discount = min(round((float) $item->price, 2), max(0, $type === 'percent' ? round((float) $item->price * $value / 100, 2) : $value));
+            $discount = min(round($gross, 2), max(0, $type === 'percent' ? round($gross * $value / 100, 2) : $value));
             $updates = array_merge($updates, [
                 'discount_type' => $value > 0 ? $type : null,
                 'discount_value' => $value > 0 ? $value : 0,
                 'discount_amount' => $discount,
-                'net_price' => round((float) $item->price - $discount, 2),
+                'net_price' => round($gross - $discount, 2),
                 'discounted_by' => $value > 0 ? $request->user()->id : null,
             ]);
+        } elseif (array_key_exists('quantity', $data)) {
+            // Keep the existing discount in sync when only the quantity changes.
+            $gross = (float) $updates['price'];
+            $type = $item->discount_type ?? 'percent';
+            $value = round((float) ($item->discount_value ?? 0), 2);
+            $discount = min($gross, max(0, $type === 'percent' ? round($gross * $value / 100, 2) : $value));
+            $updates['discount_amount'] = $discount;
+            $updates['net_price'] = round($gross - $discount, 2);
         }
 
         DB::transaction(function () use ($item, $visit, $updates) {
@@ -1841,6 +1873,21 @@ class ReceptionController extends Controller
             ->value('insurance_relation_type');
     }
 
+    private function activeInsuranceClassId(?Patient $patient, ?int $providerId = null): ?int
+    {
+        if (! $patient) {
+            return null;
+        }
+
+        $classId = $patient->insurances()
+            ->where('status', 'active')
+            ->when($providerId, fn ($query) => $query->where('insurance_provider_id', $providerId))
+            ->latest('id')
+            ->value('insurance_class_id');
+
+        return $classId ? (int) $classId : null;
+    }
+
     private function syncPatientInsurance(
         Patient $patient,
         InsuranceProvider $provider,
@@ -1848,6 +1895,7 @@ class ReceptionController extends Controller
         ?string $guarantorName = null,
         ?string $relationType = null,
         ?int $subsidiaryId = null,
+        ?int $classId = null,
     ): void {
         $exists = $patient->insurances()
             ->where('insurance_provider_id', $provider->id)
@@ -1863,6 +1911,7 @@ class ReceptionController extends Controller
                     'guarantor_name' => $guarantorName,
                     'insurance_relation_type' => $relationType,
                     'insurance_subsidiary_id' => $subsidiaryId,
+                    'insurance_class_id' => $classId,
                 ]);
 
             return;
@@ -1879,6 +1928,7 @@ class ReceptionController extends Controller
             'guarantor_name' => $guarantorName,
             'insurance_relation_type' => $relationType,
             'insurance_subsidiary_id' => $subsidiaryId,
+            'insurance_class_id' => $classId,
             'status' => 'active',
             'valid_from' => today()->toDateString(),
         ]);
@@ -1888,8 +1938,12 @@ class ReceptionController extends Controller
      * Resolve the company share percent for an item category. Falls back to the
      * provider-level split when no category coverage is configured.
      */
-    private function insuranceCompanyPercent(?InsuranceProvider $provider, string $category, ?string $relationType = null): float
-    {
+    private function insuranceCompanyPercent(
+        ?InsuranceProvider $provider,
+        string $category,
+        ?string $relationType = null,
+        ?int $classId = null,
+    ): float {
         if (! $provider) {
             return 0.0;
         }
@@ -1901,6 +1955,15 @@ class ReceptionController extends Controller
             $relation = $relations->first(fn ($item) => $item->relation_type === $relationType || $item->label === $relationType);
             if ($relation && $relation->company_share_percent !== null) {
                 return min(max((float) $relation->company_share_percent, 0), 100);
+            }
+        }
+
+        // Patient-specific insurance class (A/B/C...) overrides category coverages.
+        if ($classId) {
+            /** @var InsuranceProviderClass|null $class */
+            $class = $provider->classes()->whereKey($classId)->where('is_active', true)->first();
+            if ($class && $class->company_share_percent !== null) {
+                return min(max((float) $class->company_share_percent, 0), 100);
             }
         }
 
@@ -1930,9 +1993,14 @@ class ReceptionController extends Controller
     /**
      * @return array{0: float, 1: float} patient share, company share
      */
-    private function insuranceSplit(?InsuranceProvider $provider, float $gross, string $category = 'service', ?string $relationType = null): array
-    {
-        $companyPercent = $this->insuranceCompanyPercent($provider, $category, $relationType);
+    private function insuranceSplit(
+        ?InsuranceProvider $provider,
+        float $gross,
+        string $category = 'service',
+        ?string $relationType = null,
+        ?int $classId = null,
+    ): array {
+        $companyPercent = $this->insuranceCompanyPercent($provider, $category, $relationType, $classId);
         $companyAmount = round($gross * $companyPercent / 100, 2);
         $patientAmount = round($gross - $companyAmount, 2);
 
@@ -1942,15 +2010,20 @@ class ReceptionController extends Controller
     /**
      * Company share total for a set of items, honouring per-category coverages.
      */
-    private function insuranceCompanyTotal(?InsuranceProvider $provider, Collection $items, float $net, ?string $relationType = null): float
-    {
+    private function insuranceCompanyTotal(
+        ?InsuranceProvider $provider,
+        Collection $items,
+        float $net,
+        ?string $relationType = null,
+        ?int $classId = null,
+    ): float {
         if (! $provider || $net <= 0) {
             return 0.0;
         }
 
         $total = 0.0;
         foreach ($items as $item) {
-            $percent = $this->insuranceCompanyPercent($provider, $this->itemInsuranceCategory($item), $relationType);
+            $percent = $this->insuranceCompanyPercent($provider, $this->itemInsuranceCategory($item), $relationType, $classId);
             $total += round((float) $item->net_price * $percent / 100, 2);
         }
 
@@ -2121,8 +2194,14 @@ class ReceptionController extends Controller
      * @param  Collection<int, ReceptionVisitItem>  $items
      * @return array<int, array{patient: float, company: float}>
      */
-    private function allocateItemShares(Collection $items, float $patientTotal, float $companyTotal, ?InsuranceProvider $provider = null, ?string $relationType = null): array
-    {
+    private function allocateItemShares(
+        Collection $items,
+        float $patientTotal,
+        float $companyTotal,
+        ?InsuranceProvider $provider = null,
+        ?string $relationType = null,
+        ?int $classId = null,
+    ): array {
         $net = round((float) $items->sum(fn ($item) => (float) $item->net_price), 2);
         $rate = $net > 0 ? $companyTotal / $net : 0;
         $lastId = $items->last()?->id;
@@ -2132,7 +2211,7 @@ class ReceptionController extends Controller
         foreach ($items as $item) {
             $itemNet = round((float) $item->net_price, 2);
             if ($provider) {
-                $percent = $this->insuranceCompanyPercent($provider, $this->itemInsuranceCategory($item), $relationType);
+                $percent = $this->insuranceCompanyPercent($provider, $this->itemInsuranceCategory($item), $relationType, $classId);
                 $company = $item->id === $lastId
                     ? round($companyTotal - $companyUsed, 2)
                     : round($itemNet * $percent / 100, 2);
@@ -2192,9 +2271,10 @@ class ReceptionController extends Controller
         $discount = round((float) $items->sum(fn ($item) => (float) $item->discount_amount), 2);
         $net = round($gross - $discount, 2);
         $relationType = $this->activeInsuranceRelationType($visit->patient, $provider?->id);
-        $companyAmount = $this->insuranceCompanyTotal($provider, $items, $net, $relationType);
+        $classId = $this->activeInsuranceClassId($visit->patient, $provider?->id);
+        $companyAmount = $this->insuranceCompanyTotal($provider, $items, $net, $relationType, $classId);
         $patientAmount = round($net - $companyAmount, 2);
-        $shares = $this->allocateItemShares($items, $patientAmount, $companyAmount, $provider, $relationType);
+        $shares = $this->allocateItemShares($items, $patientAmount, $companyAmount, $provider, $relationType, $classId);
 
         foreach ($items as $item) {
             $item->update([
@@ -2468,7 +2548,14 @@ class ReceptionController extends Controller
         }
 
         if ($items && $items->isNotEmpty()) {
-            $shares = $this->allocateItemShares($items, $patientAmount, $companyAmount, $provider);
+            $shares = $this->allocateItemShares(
+                $items,
+                $patientAmount,
+                $companyAmount,
+                $provider,
+                $this->activeInsuranceRelationType($visit->patient, $provider?->id),
+                $this->activeInsuranceClassId($visit->patient, $provider?->id),
+            );
 
             foreach ($items as $item) {
                 $share = $shares[$item->id];
@@ -2527,7 +2614,8 @@ class ReceptionController extends Controller
     {
         $visit->load([
             'patient:id,mrn,first_name_ar,last_name_ar,first_name_en,last_name_en,gender,age,phone,address',
-            'patient.insurances:id,patient_id,insurance_provider_id,status,policy_number,guarantor_name,insurance_relation_type,insurance_subsidiary_id',
+            'patient.insurances:id,patient_id,insurance_provider_id,status,policy_number,guarantor_name,insurance_relation_type,insurance_subsidiary_id,insurance_class_id',
+            'patient.insurances.insuranceClass:id,name,company_share_percent,patient_share_percent',
             'branch:id,name_ar,name_en',
             'department:id,name_ar,name_en',
             'service:id,code,name_ar,name_en',
@@ -2598,6 +2686,8 @@ class ReceptionController extends Controller
                 'guarantor_name' => $activeInsurance?->guarantor_name,
                 'insurance_relation_type' => $activeInsurance?->insurance_relation_type,
                 'insurance_subsidiary_id' => $activeInsurance?->insurance_subsidiary_id,
+                'insurance_class_id' => $activeInsurance?->insurance_class_id,
+                'insurance_class_name' => $activeInsurance?->insuranceClass?->name,
             ],
             'patient_name' => $patient?->full_name_ar,
             'department' => [
@@ -2623,6 +2713,14 @@ class ReceptionController extends Controller
                 'code' => $visit->insuranceProvider->code,
                 'name' => $visit->insuranceProvider->name,
                 'coverage_percent' => $visit->insuranceProvider->coverage_percent,
+                'patient_share_percent' => $visit->insuranceProvider->patient_share_percent,
+                'company_share_percent' => $visit->insuranceProvider->company_share_percent,
+                'classes' => $visit->insuranceProvider->classes?->map(fn ($class) => [
+                    'id' => $class->id,
+                    'name' => $class->name,
+                    'patient_share_percent' => $class->patient_share_percent,
+                    'company_share_percent' => $class->company_share_percent,
+                ])->values()->all(),
             ] : null,
             'insurance_claim_number' => $visit->insuranceClaim?->claim_number,
             'items' => $visit->items->map(fn (ReceptionVisitItem $item) => [

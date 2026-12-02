@@ -49,6 +49,7 @@ class StorePatientRequest extends FormRequest
             'emergency_contact_relation' => ['nullable', 'string', 'max:30'],
             'notes' => ['nullable', 'string', 'max:2000'],
             'insurance_provider_id' => ['nullable', 'integer', 'exists:insurance_providers,id'],
+            'insurance_class_id' => ['nullable', 'integer', 'exists:insurance_provider_classes,id'],
             'registration_branch_id' => ['nullable', 'integer', 'exists:branches,id'],
             'ignore_duplicates' => ['sometimes', 'boolean'],
         ];

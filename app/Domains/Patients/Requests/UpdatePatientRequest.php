@@ -44,6 +44,7 @@ class UpdatePatientRequest extends FormRequest
             'guarantor_name' => ['sometimes', 'nullable', 'string', 'max:255'],
             'insurance_relation_type' => ['sometimes', 'nullable', 'string', 'max:120'],
             'insurance_subsidiary_id' => ['sometimes', 'nullable', 'integer', 'exists:insurance_subsidiaries,id'],
+            'insurance_class_id' => ['sometimes', 'nullable', 'integer', 'exists:insurance_provider_classes,id'],
             'status' => ['sometimes', Rule::in(['active', 'inactive', 'deceased'])],
         ];
     }

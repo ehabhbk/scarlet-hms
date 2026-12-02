@@ -9,7 +9,7 @@ class InsuranceContractService extends Model
 {
     protected $fillable = [
         'insurance_contract_id', 'category', 'item_id', 'service_code', 'service_name', 'price',
-        'patient_share_percent', 'company_share_percent',
+        'patient_share_percent', 'company_share_percent', 'requires_approval',
     ];
 
     protected function casts(): array
@@ -18,6 +18,7 @@ class InsuranceContractService extends Model
             'price' => 'decimal:2',
             'patient_share_percent' => 'decimal:2',
             'company_share_percent' => 'decimal:2',
+            'requires_approval' => 'boolean',
         ];
     }
 

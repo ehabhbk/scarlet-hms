@@ -3,6 +3,7 @@
 namespace App\Http\Controllers\Api\V1;
 
 use App\Domains\Insurance\Models\InsuranceProvider;
+use App\Domains\Insurance\Models\InsuranceProviderClass;
 use App\Domains\Insurance\Models\InsuranceProviderCoverage;
 use App\Http\Controllers\Controller;
 use App\Support\Http\ApiResponse;
@@ -42,6 +43,11 @@ class InsuranceProviderController extends Controller
             'coverages.*.category' => ['required', 'string', 'max:20'],
             'coverages.*.patient_share_percent' => ['required', 'numeric', 'min:0', 'max:100'],
             'coverages.*.company_share_percent' => ['required', 'numeric', 'min:0', 'max:100'],
+            'classes' => ['nullable', 'array'],
+            'classes.*' => ['required', 'array'],
+            'classes.*.name' => ['required', 'string', 'max:60'],
+            'classes.*.patient_share_percent' => ['required', 'numeric', 'min:0', 'max:100'],
+            'classes.*.company_share_percent' => ['required', 'numeric', 'min:0', 'max:100'],
         ]);
 
         [$patientShare, $companyShare] = $this->resolveShares($data);
@@ -78,7 +84,24 @@ class InsuranceProviderController extends Controller
             );
         }
 
-        return ApiResponse::created($provider, 'Insurance provider created.');
+        foreach ($data['classes'] ?? [] as $class) {
+            if (abs(((float) $class['patient_share_percent'] + (float) $class['company_share_percent']) - 100) > 0.01) {
+                throw ValidationException::withMessages([
+                    'classes' => ['Each class must have patient share and company share adding up to 100%.'],
+                ]);
+            }
+
+            $provider->classes()->updateOrCreate(
+                ['insurance_provider_id' => $provider->id, 'name' => $class['name']],
+                [
+                    'patient_share_percent' => $class['patient_share_percent'],
+                    'company_share_percent' => $class['company_share_percent'],
+                    'is_active' => true,
+                ],
+            );
+        }
+
+        return ApiResponse::created($provider->load('classes'), 'Insurance provider created.');
     }
 
     public function show(InsuranceProvider $provider): JsonResponse
@@ -92,6 +115,7 @@ class InsuranceProviderController extends Controller
             'subsidiaries' => fn ($query) => $query->orderBy('name'),
             'relations.relatedProvider:id,name,code',
             'coverages' => fn ($query) => $query->orderBy('category'),
+            'classes' => fn ($query) => $query->orderBy('name'),
         ]);
 
         $provider->setAttribute('contract_items', $provider->contracts
@@ -169,6 +193,65 @@ class InsuranceProviderController extends Controller
         return ApiResponse::success(null, 'Insurance coverage deleted.');
     }
 
+    public function indexClasses(InsuranceProvider $provider): JsonResponse
+    {
+        return ApiResponse::success($provider->classes()->orderBy('name')->get());
+    }
+
+    public function storeClass(Request $request, InsuranceProvider $provider): JsonResponse
+    {
+        $data = $request->validate([
+            'name' => ['required', 'string', 'max:60'],
+            'patient_share_percent' => ['required', 'numeric', 'min:0', 'max:100'],
+            'company_share_percent' => ['required', 'numeric', 'min:0', 'max:100'],
+        ]);
+
+        $this->assertClassShares($data);
+
+        $class = $provider->classes()->updateOrCreate(
+            ['insurance_provider_id' => $provider->id, 'name' => trim($data['name'])],
+            [
+                'patient_share_percent' => $data['patient_share_percent'],
+                'company_share_percent' => $data['company_share_percent'],
+                'is_active' => true,
+            ],
+        );
+
+        return ApiResponse::created($class, 'Insurance class saved.');
+    }
+
+    public function updateClass(Request $request, InsuranceProvider $provider, InsuranceProviderClass $class): JsonResponse
+    {
+        abort_if((int) $class->insurance_provider_id !== (int) $provider->id, 404);
+
+        $data = $request->validate([
+            'name' => ['sometimes', 'string', 'max:60'],
+            'patient_share_percent' => ['required', 'numeric', 'min:0', 'max:100'],
+            'company_share_percent' => ['required', 'numeric', 'min:0', 'max:100'],
+            'is_active' => ['sometimes', 'boolean'],
+        ]);
+
+        $this->assertClassShares($data);
+
+        $class->update([
+            'name' => isset($data['name']) ? trim($data['name']) : $class->name,
+            'patient_share_percent' => $data['patient_share_percent'],
+            'company_share_percent' => $data['company_share_percent'],
+            'is_active' => $data['is_active'] ?? $class->is_active,
+        ]);
+
+        return ApiResponse::success($class->fresh(), 'Insurance class updated.');
+    }
+
+    public function destroyClass(InsuranceProvider $provider, InsuranceProviderClass $class): JsonResponse
+    {
+        abort_if((int) $class->insurance_provider_id !== (int) $provider->id, 404);
+
+        $class->delete();
+
+        return ApiResponse::success(null, 'Insurance class deleted.');
+    }
+
     public function update(Request $request, InsuranceProvider $provider): JsonResponse
     {
         $data = $request->validate([
@@ -202,6 +285,18 @@ class InsuranceProviderController extends Controller
         $provider->delete();
 
         return ApiResponse::success(null, 'Insurance provider deleted.');
+    }
+
+    /**
+     * @param  array<string, mixed>  $data
+     */
+    private function assertClassShares(array $data): void
+    {
+        if (abs(((float) $data['patient_share_percent'] + (float) $data['company_share_percent']) - 100) > 0.01) {
+            throw ValidationException::withMessages([
+                'company_share_percent' => ['Patient share and company share must add up to 100%.'],
+            ]);
+        }
     }
 
     /**
