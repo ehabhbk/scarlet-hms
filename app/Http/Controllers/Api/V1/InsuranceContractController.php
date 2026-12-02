@@ -243,7 +243,11 @@ class InsuranceContractController extends Controller
      */
     public function export(Request $request, InsuranceContract $contract)
     {
-        $items = $contract->services()->orderBy('id')->get();
+        $category = $request->query('category');
+        $items = $contract->services()
+            ->when(in_array($category, self::CATEGORIES, true), fn ($q) => $q->where('category', $category))
+            ->orderBy('id')
+            ->get();
 
         $rows = [
             ['contract_number', 'category', 'service_code', 'service_name', 'price', 'patient_share_percent', 'company_share_percent', 'requires_approval'],
@@ -266,33 +270,52 @@ class InsuranceContractController extends Controller
             $csv .= implode(',', array_map(fn ($value) => '"'.str_replace('"', '""', (string) $value).'"', $row))."\r\n";
         }
 
+        $suffix = in_array($category, self::CATEGORIES, true) ? '-'.$category : '';
         return response($csv, 200, [
             'Content-Type' => 'text/csv; charset=UTF-8',
-            'Content-Disposition' => 'attachment; filename="insurance-contract-'.$contract->contract_number.'.csv"',
+            'Content-Disposition' => 'attachment; filename="insurance-contract-'.$contract->contract_number.$suffix.'.csv"',
         ]);
     }
 
     /**
      * Render (and download) an insurance contract as a PDF file.
      */
-    public function pdf(InsuranceContract $contract): Response
+    public function pdf(Request $request, InsuranceContract $contract): Response
     {
-        $html = '<h1>Insurance Contract '.$contract->contract_number.'</h1>';
-        $html .= '<table border="1" cellpadding="4" width="100%">';
-        $html .= '<tr><th>Category</th><th>Service</th><th>Price</th><th>Patient Share</th><th>Company Share</th><th>Approval</th></tr>';
-        foreach ($contract->services()->orderBy('id')->get() as $service) {
+        $category = $request->query('category');
+        $items = $contract->services()
+            ->when(in_array($category, self::CATEGORIES, true), fn ($q) => $q->where('category', $category))
+            ->orderBy('id')
+            ->get();
+
+        $categoryLabels = [
+            'service' => 'عقد خدمات',
+            'lab' => 'عقد مختبر',
+            'radiology' => 'عقد أشعة',
+            'pharmacy' => 'عقد صيدلية',
+        ];
+        $title = $categoryLabels[$category] ?? 'عقد تأمين';
+        $providerName = e((string) ($contract->provider?->name ?? ''));
+
+        $html = '<div dir="rtl" style="font-family: DejaVu Sans, sans-serif; font-size:12px;">';
+        $html .= '<h2 style="margin:0 0 8px 0;">'.$title.' - '.$providerName.'</h2>';
+        $html .= '<p style="margin:0 0 12px 0;">رقم العقد: '.e((string) $contract->contract_number).'</p>';
+        $html .= '<table border="1" cellpadding="6" cellspacing="0" width="100%" style="border-collapse:collapse;">';
+        $html .= '<thead><tr style="background:#f3f4f6;"><th>الرمز</th><th>العنصر</th><th>السعر</th><th>تحمل المريض %</th><th>تحمل الشركة %</th><th>يتطلب موافقة</th></tr></thead><tbody>';
+        foreach ($items as $service) {
             $html .= '<tr>';
-            $html .= '<td>'.e((string) $service->category).'</td>';
+            $html .= '<td>'.e((string) ($service->service_code ?? '')).'</td>';
             $html .= '<td>'.e((string) ($service->service_name ?? '')).'</td>';
             $html .= '<td>'.(float) $service->price.'</td>';
             $html .= '<td>'.(float) $service->patient_share_percent.'</td>';
             $html .= '<td>'.(float) $service->company_share_percent.'</td>';
-            $html .= '<td>'.($service->requires_approval ? 'Yes' : 'No').'</td>';
+            $html .= '<td>'.($service->requires_approval ? 'نعم' : 'لا').'</td>';
             $html .= '</tr>';
         }
-        $html .= '</table>';
+        $html .= '</tbody></table></div>';
 
-        return Pdf::loadHTML($html)->download('insurance-contract-'.$contract->contract_number.'.pdf');
+        $suffix = in_array($category, self::CATEGORIES, true) ? '-'.$category : '';
+        return Pdf::loadHTML($html)->download('insurance-contract-'.$contract->contract_number.$suffix.'.pdf');
     }
 
     public function updateService(Request $request, InsuranceContractService $service): JsonResponse
