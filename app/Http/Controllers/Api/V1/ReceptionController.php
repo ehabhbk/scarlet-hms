@@ -217,6 +217,9 @@ class ReceptionController extends Controller
         $branchId = $this->branchId($request);
         $date = $request->date('date')?->toDateString() ?: today()->toDateString();
 
+        $user = $request->user();
+        $canOverride = $user?->hasPermission(\App\Support\Permissions::RECEPTION_DEPARTMENTS_OVERRIDE);
+
         $sessions = ReceptionDepartmentSession::query()
             ->where('branch_id', $branchId)
             ->whereDate('session_date', $date)
@@ -233,8 +236,10 @@ class ReceptionController extends Controller
             ->orderBy('sort_order')
             ->orderBy('name_ar')
             ->get()
-            ->map(function (Department $department) use ($sessions) {
+            ->map(function (Department $department) use ($sessions, $user, $canOverride) {
                 $session = $sessions->get($department->id);
+                $isOwn = $session && $user && $session->opened_by === $user->id;
+                $isOpenForUser = $session && ($canOverride || $isOwn);
 
                 return [
                     'id' => $department->id,
@@ -243,7 +248,9 @@ class ReceptionController extends Controller
                     'name_en' => $department->name_en,
                     'name' => app()->getLocale() === 'ar' ? $department->name_ar : ($department->name_en ?: $department->name_ar),
                     'is_active' => true,
-                    'is_open' => (bool) $session,
+                    'is_open' => (bool) $isOpenForUser,
+                    'is_open_by_other' => (bool) ($session && ! $isOpenForUser),
+                    'opened_by_user_id' => $session?->opened_by,
                     'session_id' => $session?->id,
                     'doctor_id' => $session?->doctor_id,
                     'doctor_name' => $session?->doctor?->name ?: $session?->doctor?->username,
@@ -307,7 +314,7 @@ class ReceptionController extends Controller
         $shift = $this->currentOpenShift($branchId);
         abort_if(! $shift, 422, 'Open a reception shift before updating a department.');
 
-        $session = $this->requireOpenDepartmentSession($branchId, (int) $department->id, $shift);
+        $session = $this->requireOpenDepartmentSession($branchId, (int) $department->id, $shift, $request->user());
 
         $data = $request->validate([
             'doctor_id' => ['nullable', 'integer', Rule::exists('users', 'id')->where('is_active', true)],
@@ -344,9 +351,14 @@ class ReceptionController extends Controller
             ->latest('id')
             ->firstOrFail();
 
+        $user = $request->user();
+        if ($session->opened_by !== $user->id && ! $user->hasPermission(\App\Support\Permissions::RECEPTION_DEPARTMENTS_OVERRIDE)) {
+            abort(403, 'This department is open by another user.');
+        }
+
         $session->update([
             'status' => ReceptionDepartmentSession::STATUS_CLOSED,
-            'closed_by' => $request->user()->id,
+            'closed_by' => $user->id,
             'closed_at' => now(),
         ]);
 
@@ -744,7 +756,7 @@ class ReceptionController extends Controller
         $branchId = $this->branchId($request);
         $shift = $this->currentOpenShift($branchId);
         abort_if(! $shift, 422, 'Open a reception shift before charging services.');
-        $session = $this->requireOpenDepartmentSession($branchId, (int) $receptionVisit->department_id, $shift);
+        $session = $this->requireOpenDepartmentSession($branchId, (int) $receptionVisit->department_id, $shift, $request->user());
 
         $discounts = [];
         foreach ($data['discounts'] ?? [] as $discount) {
@@ -1209,7 +1221,7 @@ class ReceptionController extends Controller
         foreach ($visitIds as $id) {
             $visit = $visits->get($id);
             $this->assertVisitEditable($request, $visit);
-            $this->requireOpenDepartmentSession($branchId, (int) $visit->department_id, $shift);
+            $this->requireOpenDepartmentSession($branchId, (int) $visit->department_id, $shift, $request->user());
 
             $items = $visit->items()->get();
             abort_if($items->isEmpty(), 422, 'One of the receipts has no assigned items to collect.');
@@ -1505,6 +1517,7 @@ class ReceptionController extends Controller
      */
     public function deletePayment(Request $request, ReceptionVisit $receptionVisit): JsonResponse
     {
+        abort_unless($request->user()?->hasPermission(\App\Support\Permissions::RECEPTION_PAYMENT_DELETE), 403, 'You cannot delete payments.');
         $this->assertVisitEditable($request, $receptionVisit);
 
         $data = $request->validate([
@@ -1740,7 +1753,8 @@ class ReceptionController extends Controller
     private function requireOpenDepartmentSession(
         int $branchId,
         int $departmentId,
-        ReceptionShift $shift
+        ReceptionShift $shift,
+        $user = null
     ): ReceptionDepartmentSession {
         $session = ReceptionDepartmentSession::query()
             ->where('branch_id', $branchId)
@@ -1752,6 +1766,9 @@ class ReceptionController extends Controller
             ->first();
 
         abort_if(! $session, 422, 'Open this department before registering or charging patients.');
+        if ($user && $session->opened_by !== $user->id && ! $user->hasPermission(\App\Support\Permissions::RECEPTION_DEPARTMENTS_OVERRIDE)) {
+            abort(403, 'This department is open by another user.');
+        }
 
         return $session;
     }
@@ -2945,6 +2962,33 @@ class ReceptionController extends Controller
                 }
                 $byPaymentMethod[$methodKey]['amount'] += (float) $payment->amount;
                 $byPaymentMethod[$methodKey]['count'] += 1;
+
+                $user = $payment->collector;
+                $userKey = $user?->id ?: 'none';
+                if (! isset($byUser[$userKey])) {
+                    $byUser[$userKey] = [
+                        'id' => $user?->id,
+                        'name' => $user?->name ?: $user?->username ?: '—',
+                        'username' => $user?->username ?: '',
+                        'amount' => 0,
+                        'count' => 0,
+                        'by_payment_method' => [],
+                    ];
+                }
+                $byUser[$userKey]['amount'] += (float) $payment->amount;
+                $byUser[$userKey]['count'] += 1;
+                if (! isset($byUser[$userKey]['by_payment_method'][$methodKey])) {
+                    $byUser[$userKey]['by_payment_method'][$methodKey] = [
+                        'id' => $method?->id,
+                        'code' => $method?->code ?: $payment->method ?: 'none',
+                        'name_ar' => $method?->name_ar ?: ($payment->method ?: 'بدون تحصيل'),
+                        'name_en' => $method?->name_en ?: ($payment->method ?: 'No collection'),
+                        'amount' => 0,
+                        'count' => 0,
+                    ];
+                }
+                $byUser[$userKey]['by_payment_method'][$methodKey]['amount'] += (float) $payment->amount;
+                $byUser[$userKey]['by_payment_method'][$methodKey]['count'] += 1;
             }
 
             if ($visitPayments->isEmpty() && $visitOutstanding > 0.01) {
@@ -2960,22 +3004,6 @@ class ReceptionController extends Controller
                 }
                 $byPaymentMethod['none']['amount'] += $visitOutstanding;
                 $byPaymentMethod['none']['count'] += 1;
-            }
-
-            if ($visitCollected > 0.01) {
-                $user = $visitPayments->first()?->collector;
-                $userKey = $user?->id ?: 'none';
-                if (! isset($byUser[$userKey])) {
-                    $byUser[$userKey] = [
-                        'id' => $user?->id,
-                        'name' => $user?->name ?: $user?->username ?: '—',
-                        'username' => $user?->username ?: '',
-                        'amount' => 0,
-                        'count' => 0,
-                    ];
-                }
-                $byUser[$userKey]['amount'] += $visitCollected;
-                $byUser[$userKey]['count'] += 1;
             }
 
             $department = $visit->department;
@@ -3108,7 +3136,7 @@ class ReceptionController extends Controller
                 'paid_receipts_count' => $paidReceipts,
                 'unpaid_receipts_count' => $unpaidReceipts,
                 'by_payment_method' => array_values($byPaymentMethod),
-                'by_user' => array_values($byUser),
+                'by_user' => array_values(array_map(function ($u) { $u['by_payment_method'] = array_values($u['by_payment_method'] ?? []); return $u; }, $byUser)),
                 'by_department' => array_values($byDepartment),
                 'by_insurance_provider' => array_values($byInsuranceProvider),
                 'by_staff' => $byStaff,

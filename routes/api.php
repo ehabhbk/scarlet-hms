@@ -885,6 +885,24 @@ Route::prefix('v1')->group(function () {
         Route::get('reports/commissions', [ReportController::class, 'commissions'])
             ->middleware('permission:reports.view')
             ->name('api.reports.commissions');
+        Route::get('reports/department-stats', [ReportController::class, 'departmentStats'])
+            ->middleware('permission:dashboard.view|reports.view')
+            ->name('api.reports.department-stats');
+        Route::get('reports/service-stats', [ReportController::class, 'serviceStats'])
+            ->middleware('permission:dashboard.view|reports.view')
+            ->name('api.reports.service-stats');
+        Route::get('reports/radiology-stats', [ReportController::class, 'radiologyStats'])
+            ->middleware('permission:dashboard.view|reports.view')
+            ->name('api.reports.radiology-stats');
+        Route::get('reports/lab-stats', [ReportController::class, 'labStats'])
+            ->middleware('permission:dashboard.view|reports.view')
+            ->name('api.reports.lab-stats');
+        Route::get('reports/staff-stats', [ReportController::class, 'staffStats'])
+            ->middleware('permission:dashboard.view|reports.view')
+            ->name('api.reports.staff-stats');
+        Route::get('reports/insurance-stats', [ReportController::class, 'insuranceStats'])
+            ->middleware('permission:dashboard.view|reports.view')
+            ->name('api.reports.insurance-stats');
 
         /*
         |--------------------------------------------------------------------------
