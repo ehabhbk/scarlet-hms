@@ -28,6 +28,7 @@ use App\Domains\Reception\Models\ReceptionDepartmentSession;
 use App\Domains\Reception\Models\ReceptionShift;
 use App\Domains\Reception\Models\ReceptionVisit;
 use App\Domains\Reception\Models\ReceptionVisitItem;
+use App\Domains\Reception\Models\StaffEntitlementPayment;
 use App\Domains\Scheduling\Models\QueueTicket;
 use App\Domains\Scheduling\Services\QueueService;
 use App\Domains\Services\Models\Service;
@@ -370,6 +371,66 @@ class ReceptionController extends Controller
         ]);
 
         return ApiResponse::success($session->load(['department:id,name_ar,name_en', 'opener:id,name,username']), 'Department closed.');
+    }
+
+    /**
+     * Send a staff entitlement payout for a reception shift. The amount is
+     * validated against the staff due calculated from the shift's assigned
+     * services, then recorded with one or more payment methods.
+     */
+    public function sendEntitlement(Request $request, ReceptionShift $shift): JsonResponse
+    {
+        $branchId = $this->branchId($request);
+        abort_if($shift->branch_id !== $branchId, 404);
+
+        $user = $request->user();
+        abort_unless(
+            $user?->hasAnyPermission([Permissions::RECEPTION_MANAGE, Permissions::PAYMENTS_COLLECT, Permissions::RECEPTION_DEPARTMENTS_OVERRIDE]) ?? false,
+            403,
+            'You cannot send staff entitlements.'
+        );
+
+        $data = $request->validate([
+            'staff_id' => ['required', 'integer', 'exists:users,id'],
+            'methods' => ['nullable', 'array', 'min:1'],
+            'methods.*.method' => ['required', 'string', Rule::exists(PaymentMethod::class, 'code')],
+            'methods.*.amount' => ['required', 'numeric', 'min:0'],
+        ]);
+
+        $staffId = (int) $data['staff_id'];
+        $methods = collect($data['methods'] ?? []);
+        $amount = round((float) $methods->sum('amount'), 2);
+        abort_if($amount <= 0, 422, 'The entitlement amount must be greater than zero.');
+
+        $due = $this->staffShiftEntitlement($branchId, $shift, $staffId);
+        abort_if($amount > round($due, 2) + 0.001, 422, 'The entitlement amount exceeds the staff due for this shift.');
+
+        $sent = collect();
+        foreach ($methods as $method) {
+            $methodAmount = round((float) $method['amount'], 2);
+            if ($methodAmount <= 0) {
+                continue;
+            }
+
+            $sent->push(StaffEntitlementPayment::query()->create([
+                'shift_id' => $shift->id,
+                'staff_id' => $staffId,
+                'amount' => $methodAmount,
+                'method' => $method['method'],
+                'paid_at' => now(),
+                'sent_by' => $user->id,
+                'notes' => 'Entitlement payout',
+            ]));
+        }
+
+        abort_if($sent->isEmpty(), 422, 'No valid entitlement payment methods were provided.');
+
+        return ApiResponse::success([
+            'sent' => $sent->values()->all(),
+            'staff_id' => $staffId,
+            'amount' => $amount,
+            'due' => $due,
+        ], 'Entitlement sent.');
     }
 
     /**
@@ -2892,6 +2953,49 @@ class ReceptionController extends Controller
         ];
     }
 
+    private function staffShiftEntitlement(int $branchId, ReceptionShift $shift, int $staffId): float
+    {
+        $visits = $shift->visits()->with(['items'])->get();
+
+        $total = 0.0;
+        foreach ($visits as $visit) {
+            foreach ($visit->items as $item) {
+                if ($item->type !== ReceptionVisitItem::TYPE_SERVICE) {
+                    continue;
+                }
+
+                $net = round((float) $item->net_price, 2);
+                if ($net <= 0) {
+                    continue;
+                }
+
+                $service = $item->reference_id ? Service::query()->with('entitlements')->find($item->reference_id) : null;
+                $insured = $visit->insurance_provider_id !== null
+                    || (float) $visit->insurance_company_amount > 0
+                    || (float) $item->insurance_amount > 0;
+                $dues = $service ? $this->serviceEntitlements($service, $net, $insured) : ['doctor' => $net, 'nurse' => $net];
+
+                $doctorId = ! empty($item->doctor_id) ? (int) $item->doctor_id : null;
+                $nurseIds = array_values(array_unique(array_filter(array_map(
+                    'intval',
+                    array_merge($item->nurse_ids ?? [], $item->nurse_id ? [(int) $item->nurse_id] : []),
+                ))));
+
+                if ($doctorId && $doctorId === $staffId) {
+                    $total += (float) $dues['doctor'];
+                }
+
+                foreach ($nurseIds as $nurseId) {
+                    if ($nurseId === $staffId) {
+                        $total += (float) round($dues['nurse'] / count($nurseIds), 2);
+                    }
+                }
+            }
+        }
+
+        return round($total, 2);
+    }
+
     private function shiftSummary(ReceptionShift $shift, $viewer = null, bool $mine = false): array
     {
         $shift->loadMissing(['opener:id,name,username', 'closer:id,name,username', 'branch:id,name_ar,name_en']);
@@ -3071,6 +3175,7 @@ class ReceptionController extends Controller
                 $byInsuranceProvider[$provider->id]['count'] += 1;
             }
 
+            $visitStaffSeen = [];
             foreach ($visit->items as $item) {
                 if ($item->type !== ReceptionVisitItem::TYPE_SERVICE) {
                     continue;
@@ -3097,20 +3202,44 @@ class ReceptionController extends Controller
 
                 if ($doctorId) {
                     if (! isset($staffTotals[$doctorId])) {
-                        $staffTotals[$doctorId] = ['role' => 'doctor', 'amount' => 0, 'count' => 0];
+                        $staffTotals[$doctorId] = [
+                            'role' => 'doctor',
+                            'amount' => 0,
+                            'count' => 0,
+                            'patients' => 0,
+                            'department_id' => $department?->id ?: null,
+                            'department_name_ar' => $department?->name_ar ?: null,
+                            'department_name_en' => $department?->name_en ?: null,
+                        ];
                     }
                     $staffTotals[$doctorId]['amount'] += $dues['doctor'];
                     $staffTotals[$doctorId]['count'] += 1;
+                    if (! isset($visitStaffSeen[$doctorId])) {
+                        $visitStaffSeen[$doctorId] = true;
+                        $staffTotals[$doctorId]['patients'] += 1;
+                    }
                 }
 
                 if ($nurseIds !== []) {
                     $nurseShare = round($dues['nurse'] / count($nurseIds), 2);
                     foreach ($nurseIds as $nurseId) {
                         if (! isset($staffTotals[$nurseId])) {
-                            $staffTotals[$nurseId] = ['role' => 'nurse', 'amount' => 0, 'count' => 0];
+                            $staffTotals[$nurseId] = [
+                                'role' => 'nurse',
+                                'amount' => 0,
+                                'count' => 0,
+                                'patients' => 0,
+                                'department_id' => $department?->id ?: null,
+                                'department_name_ar' => $department?->name_ar ?: null,
+                                'department_name_en' => $department?->name_en ?: null,
+                            ];
                         }
                         $staffTotals[$nurseId]['amount'] += $nurseShare;
                         $staffTotals[$nurseId]['count'] += 1;
+                        if (! isset($visitStaffSeen[$nurseId])) {
+                            $visitStaffSeen[$nurseId] = true;
+                            $staffTotals[$nurseId]['patients'] += 1;
+                        }
                     }
                 }
             }
@@ -3141,6 +3270,10 @@ class ReceptionController extends Controller
                 ] : null,
                 'amount' => round((float) $entry['amount'], 2),
                 'count' => (int) $entry['count'],
+                'patients' => (int) ($entry['patients'] ?? 0),
+                'department_id' => isset($staffTotals[$staffId]['department_id']) ? (int) $staffTotals[$staffId]['department_id'] : null,
+                'department_name_ar' => $staffTotals[$staffId]['department_name_ar'] ?? null,
+                'department_name_en' => $staffTotals[$staffId]['department_name_en'] ?? null,
             ];
         }
 
@@ -3177,6 +3310,7 @@ class ReceptionController extends Controller
                 'by_department' => array_values($byDepartment),
                 'by_insurance_provider' => array_values($byInsuranceProvider),
                 'by_staff' => $byStaff,
+                'sent_entitlement' => round((float) StaffEntitlementPayment::query()->where('shift_id', $shift->id)->sum('amount'), 2),
             ],
         ];
     }

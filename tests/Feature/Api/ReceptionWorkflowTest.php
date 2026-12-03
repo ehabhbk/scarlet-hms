@@ -373,6 +373,55 @@ class ReceptionWorkflowTest extends ApiTestCase
         $this->assertEqualsWithDelta(130, (float) $nurse['amount'], 0.01);
     }
 
+    public function test_staff_entitlement_can_be_sent_for_a_shift(): void
+    {
+        $admin = $this->actingAsRole('hospital_admin');
+
+        $this->postJson('/api/v1/reception/shifts/open', ['opening_balance' => 0])->assertCreated();
+        $this->postJson('/api/v1/reception/departments/'.$this->department->id.'/open')->assertCreated();
+
+        Sanctum::actingAs($admin, ['*']);
+
+        $cash = PaymentMethod::query()->where('code', 'cash')->firstOrFail();
+        $service = Service::query()->where('code', 'CONSULT')->firstOrFail();
+
+        $register = $this->postJson('/api/v1/reception/visits', [
+            'name' => 'Entitlement Patient',
+            'phone' => '0500000042',
+            'gender' => 'male',
+            'age' => 41,
+            'address' => 'Entitlement address',
+            'department_id' => $this->department->id,
+            'service_id' => $service->id,
+            'doctor_id' => $this->doctor->id,
+            'nurse_id' => $this->nurse->id,
+            'payment_method_id' => $cash->id,
+        ])->assertCreated();
+
+        $summary = $this->getJson('/api/v1/reception/shifts/current')->assertOk()->json('data');
+        $doctorEntry = collect($summary['totals']['by_staff'])->firstWhere('id', $this->doctor->id);
+        $this->assertNotNull($doctorEntry);
+        $due = (float) $doctorEntry['amount'];
+        $this->assertGreaterThan(0, $due);
+
+        $shiftId = (int) ReceptionShift::query()->where('status', 'open')->value('id');
+
+        $this->postJson('/api/v1/reception/shifts/'.$shiftId.'/entitlements/send', [
+            'staff_id' => $this->doctor->id,
+            'methods' => [
+                ['method' => 'cash', 'amount' => $due],
+            ],
+        ])->assertOk()->assertJsonPath('data.staff_id', $this->doctor->id);
+
+        $this->assertDatabaseCount('staff_entitlement_payments', 1);
+        $this->assertDatabaseHas('staff_entitlement_payments', [
+            'shift_id' => $shiftId,
+            'staff_id' => $this->doctor->id,
+            'amount' => $due,
+            'method' => 'cash',
+        ]);
+    }
+
     public function test_all_assigned_receipts_can_be_paid_together(): void
     {
         $admin = $this->actingAsRole('hospital_admin');

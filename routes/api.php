@@ -214,6 +214,9 @@ Route::prefix('v1')->group(function () {
         Route::post('reception/shifts/{shift}/close', [ReceptionController::class, 'closeShift'])
             ->middleware('permission:reception.shift.manage')
             ->name('api.reception.shifts.close');
+        Route::post('reception/shifts/{shift}/entitlements/send', [ReceptionController::class, 'sendEntitlement'])
+            ->middleware('permission:reception.manage|payments.collect')
+            ->name('api.reception.shifts.entitlements.send');
 
         Route::get('reception/departments', [ReceptionController::class, 'departments'])
             ->middleware('permission:reception.view')
