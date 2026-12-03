@@ -143,6 +143,11 @@ class EncounterService
                     ]);
             }
 
+            $wasInProgress = QueueTicket::query()
+                ->where('encounter_id', $encounter->id)
+                ->whereIn('status', [QueueTicket::STATUS_CALLED, QueueTicket::STATUS_IN_PROGRESS])
+                ->exists();
+
             QueueTicket::query()
                 ->where('encounter_id', $encounter->id)
                 ->whereIn('status', [QueueTicket::STATUS_CALLED, QueueTicket::STATUS_IN_PROGRESS])
@@ -150,6 +155,33 @@ class EncounterService
                     'status' => QueueTicket::STATUS_COMPLETED,
                     'completed_at' => now(),
                 ]);
+
+            if ($wasInProgress) {
+                // The visit ended: hand the clinic flow over to the next
+                // waiting patient in the same department (doctor scoped when set).
+                $nextTicket = QueueTicket::query()
+                    ->where('branch_id', $encounter->branch_id)
+                    ->where('department_id', $encounter->department_id)
+                    ->whereDate('queue_date', today()->toDateString())
+                    ->where('status', QueueTicket::STATUS_WAITING)
+                    ->when($encounter->doctor_id, function ($query) use ($encounter) {
+                        $query->where(function ($inner) use ($encounter) {
+                            $inner->whereNull('doctor_id')->orWhere('doctor_id', $encounter->doctor_id);
+                        });
+                    })
+                    ->orderByRaw("CASE priority WHEN 'emergency' THEN 0 WHEN 'urgent' THEN 1 ELSE 2 END")
+                    ->orderBy('number')
+                    ->lockForUpdate()
+                    ->first();
+
+                if ($nextTicket) {
+                    $nextTicket->update([
+                        'status' => QueueTicket::STATUS_CALLED,
+                        'called_at' => now(),
+                        'skip_reason' => null,
+                    ]);
+                }
+            }
         });
 
         event(new ConsultationCompleted($encounter->fresh(), $actor));
