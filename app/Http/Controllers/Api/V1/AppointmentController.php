@@ -27,6 +27,7 @@ class AppointmentController extends Controller
                 'department:id,name_ar,name_en',
                 'branch:id,code,name_ar,name_en',
                 'queueTicket',
+                'creator:id,name',
             ]);
 
         if ($date = $request->string('date')->toString()) {

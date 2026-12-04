@@ -26,7 +26,7 @@ class RadiologyOrderController extends Controller
     public function index(Request $request): JsonResponse
     {
         $query = RadiologyOrder::query()
-            ->with(['patient:id,mrn,first_name_ar,last_name_ar,first_name_en,last_name_en', 'doctor:id,name', 'branch:id,name_ar,name_en', 'sourceDevice:id,code,name,modality']);
+            ->with(['patient:id,mrn,first_name_ar,last_name_ar,first_name_en,last_name_en', 'doctor:id,name', 'branch:id,name_ar,name_en', 'sourceDevice:id,code,name,modality', 'study:id,code,name_ar,name_en,modality', 'reporter:id,name', 'images.device:id,code,name']);
 
         if ($status = $request->string('status')->toString()) {
             $query->where('status', $status);

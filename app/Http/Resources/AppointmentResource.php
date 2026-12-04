@@ -35,6 +35,8 @@ class AppointmentResource extends JsonResource
             'cancelled_at' => $this->cancelled_at?->toIso8601String(),
             'cancellation_reason' => $this->cancellation_reason,
             'queue_ticket' => new QueueTicketResource($this->whenLoaded('queueTicket')),
+            'created_by' => $this->created_by,
+            'requested_by' => $this->whenLoaded('creator', fn () => $this->creator?->name),
             'created_at' => $this->created_at?->toIso8601String(),
         ];
     }

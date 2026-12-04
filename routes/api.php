@@ -285,6 +285,21 @@ Route::prefix('v1')->group(function () {
         Route::post('encounters', [EncounterController::class, 'store'])
             ->middleware('permission:encounters.create')
             ->name('api.encounters.store');
+        Route::get('encounters/on-duty', [EncounterController::class, 'onDuty'])
+            ->middleware('permission:encounters.view')
+            ->name('api.encounters.on-duty');
+        Route::get('encounters/catalogs', [EncounterController::class, 'catalogs'])
+            ->middleware('permission:encounters.view')
+            ->name('api.encounters.catalogs');
+        Route::get('encounters/{encounter}/medical-file', [EncounterController::class, 'medicalFile'])
+            ->middleware('permission:encounters.view')
+            ->name('api.encounters.medical-file');
+        Route::get('encounters/{encounter}/services', [EncounterController::class, 'services'])
+            ->middleware('permission:encounters.view')
+            ->name('api.encounters.services.index');
+        Route::patch('encounters/{encounter}/services/{item}', [EncounterController::class, 'assignService'])
+            ->middleware('permission:encounters.update')
+            ->name('api.encounters.services.assign');
         Route::get('encounters/{encounter}', [EncounterController::class, 'show'])
             ->middleware('permission:encounters.view')
             ->name('api.encounters.show');
@@ -303,6 +318,15 @@ Route::prefix('v1')->group(function () {
         Route::post('encounters/{encounter}/notes', [EncounterController::class, 'storeNote'])
             ->middleware('permission:clinical_notes.create')
             ->name('api.encounters.notes.store');
+        Route::get('encounters/{encounter}/patient-vitals', [EncounterController::class, 'patientVitals'])
+            ->middleware('permission:encounters.view')
+            ->name('api.encounters.patient-vitals');
+        Route::get('encounters/{encounter}/chart', [EncounterController::class, 'chart'])
+            ->middleware('permission:encounters.view')
+            ->name('api.encounters.chart');
+        Route::post('encounters/{encounter}/requests', [EncounterController::class, 'requestItems'])
+            ->middleware('permission:encounters.update')
+            ->name('api.encounters.requests.store');
 
         /*
         |--------------------------------------------------------------------------

@@ -54,6 +54,7 @@ class Encounter extends Model
         'ended_at',
         'chief_complaint',
         'history',
+        'history_data',
         'examination',
         'assessment',
         'plan',
@@ -69,6 +70,7 @@ class Encounter extends Model
             'started_at' => 'datetime',
             'ended_at' => 'datetime',
             'signed_at' => 'datetime',
+            'history_data' => 'array',
         ];
     }
 

@@ -9,14 +9,30 @@ use App\Domains\Encounters\Requests\StoreEncounterRequest;
 use App\Domains\Encounters\Requests\StoreVitalsRequest;
 use App\Domains\Encounters\Requests\UpdateEncounterRequest;
 use App\Domains\Encounters\Services\EncounterService;
+use App\Domains\Identity\Models\User;
+use App\Domains\Laboratory\Models\LabOrder;
+use App\Domains\Laboratory\Models\LabTest;
+use App\Domains\Pharmacy\Models\Prescription;
+use App\Domains\Radiology\Models\RadiologyOrder;
+use App\Domains\Radiology\Models\RadiologyStudy;
+use App\Domains\Reception\Models\ReceptionDepartmentSession;
+use App\Domains\Reception\Models\ReceptionShift;
+use App\Domains\Reception\Models\ReceptionVisit;
+use App\Domains\Reception\Models\ReceptionVisitItem;
+use App\Domains\Reception\Services\DoctorRequestService;
+use App\Domains\Scheduling\Models\Appointment;
+use App\Domains\Services\Models\Service;
 use App\Http\Controllers\Controller;
 use App\Http\Resources\ClinicalNoteResource;
 use App\Http\Resources\DiagnosisResource;
 use App\Http\Resources\EncounterResource;
 use App\Http\Resources\VitalSignResource;
 use App\Support\Http\ApiResponse;
+use Barryvdh\DomPDF\Facade\Pdf;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Illuminate\Http\Response;
+use Illuminate\Validation\Rule;
 
 class EncounterController extends Controller
 {
@@ -67,6 +83,14 @@ class EncounterController extends Controller
             $query->whereDate('started_at', $date);
         }
 
+        if ($dateFrom = $request->string('date_from')->toString()) {
+            $query->whereDate('started_at', '>=', $dateFrom);
+        }
+
+        if ($dateTo = $request->string('date_to')->toString()) {
+            $query->whereDate('started_at', '<=', $dateTo);
+        }
+
         if ($search = $request->string('search')->toString()) {
             $like = '%'.$search.'%';
             $query->where(function ($q) use ($like) {
@@ -87,6 +111,54 @@ class EncounterController extends Controller
             ->withQueryString();
 
         return ApiResponse::paginated($encounters, EncounterResource::collection($encounters));
+    }
+
+    /**
+     * Doctor and nurse names currently on duty for the viewer's branch and
+     * department. Read from the open reception department sessions.
+     */
+    public function onDuty(Request $request): JsonResponse
+    {
+        $user = $request->user();
+        $branchId = $request->integer('branch_id') ?: (int) $user?->branch_id;
+        $departmentId = $request->integer('department_id') ?: (int) $user?->department_id;
+
+        $shift = ReceptionShift::query()
+            ->where('branch_id', $branchId)
+            ->where('status', ReceptionShift::STATUS_OPEN)
+            ->latest('id')
+            ->first();
+
+        $sessions = $shift
+            ? ReceptionDepartmentSession::query()
+                ->where('branch_id', $branchId)
+                ->where('reception_shift_id', $shift->id)
+                ->where('status', ReceptionDepartmentSession::STATUS_OPEN)
+                ->when($departmentId, fn ($query) => $query->where('department_id', $departmentId))
+                ->with([
+                    'doctor:id,name,username',
+                    'nurse:id,name,username',
+                    'department:id,name_ar,name_en',
+                ])
+                ->get()
+            : collect();
+
+        $doctorNames = $sessions->map(fn ($session) => $session->doctor?->name ?: $session->doctor?->username)->filter()->unique()->values();
+        $nurseNames = $sessions->map(fn ($session) => $session->nurse?->name ?: $session->nurse?->username)->filter()->unique()->values();
+
+        return ApiResponse::success([
+            'shift' => $shift ? $this->shiftBrief($shift) : null,
+            'doctor_names' => $doctorNames,
+            'nurse_names' => $nurseNames,
+            'departments' => $sessions->map(fn ($session) => [
+                'session_id' => $session->id,
+                'department_id' => $session->department_id,
+                'department_name_ar' => $session->department?->name_ar,
+                'department_name_en' => $session->department?->name_en,
+                'doctor_name' => $session->doctor?->name ?: $session->doctor?->username,
+                'nurse_name' => $session->nurse?->name ?: $session->nurse?->username,
+            ])->values(),
+        ]);
     }
 
     public function store(StoreEncounterRequest $request): JsonResponse
@@ -176,5 +248,343 @@ class EncounterController extends Controller
             new ClinicalNoteResource($note->load('author:id,name')),
             __('encounters.note_added')
         );
+    }
+
+    /**
+     * All vital signs recorded for the patient across every visit. Used by the
+     * encounter vitals tab to show trends between visits.
+     */
+    public function patientVitals(Encounter $encounter): JsonResponse
+    {
+        $vitals = $encounter->patient
+            ? $encounter->patient->vitalSigns()
+                ->with(['recordedBy:id,name', 'encounter:id,encounter_number,started_at'])
+                ->orderByDesc('recorded_at')
+                ->limit(100)
+                ->get()
+            : collect();
+
+        $rows = $vitals->map(fn ($vital) => [
+            'id' => $vital->id,
+            'patient_id' => $vital->patient_id,
+            'encounter_id' => $vital->encounter_id,
+            'encounter_number' => $vital->encounter?->encounter_number,
+            'encounter_started_at' => $vital->encounter?->started_at?->toIso8601String(),
+            'temperature_c' => $vital->temperature_c,
+            'heart_rate' => $vital->heart_rate,
+            'respiratory_rate' => $vital->respiratory_rate,
+            'systolic_bp' => $vital->systolic_bp,
+            'diastolic_bp' => $vital->diastolic_bp,
+            'oxygen_saturation' => $vital->oxygen_saturation,
+            'weight_kg' => $vital->weight_kg,
+            'height_cm' => $vital->height_cm,
+            'bmi' => $vital->bmi,
+            'pain_score' => $vital->pain_score,
+            'notes' => $vital->notes,
+            'recorded_by' => $vital->recordedBy?->name,
+            'recorded_at' => $vital->recorded_at?->toIso8601String(),
+        ])->values();
+
+        return ApiResponse::success($rows);
+    }
+
+    /**
+     * Chart data for the encounter tabs: laboratory orders, radiology orders
+     * with their images and reports, prescriptions and appointments. Served
+     * from the encounters permission so doctors and nurses can read it without
+     * the department-specific permissions of each module.
+     */
+    public function chart(Encounter $encounter): JsonResponse
+    {
+        $patientId = $encounter->patient_id;
+
+        $labOrders = LabOrder::query()
+            ->where('patient_id', $patientId)
+            ->with(['doctor:id,name', 'items.test'])
+            ->orderByDesc('id')
+            ->limit(50)
+            ->get();
+
+        $radiologyOrders = RadiologyOrder::query()
+            ->where('patient_id', $patientId)
+            ->with(['doctor:id,name', 'reporter:id,name', 'study:id,code,name_ar,name_en,modality', 'images'])
+            ->orderByDesc('id')
+            ->limit(50)
+            ->get();
+
+        $prescriptions = Prescription::query()
+            ->where('patient_id', $patientId)
+            ->with(['doctor:id,name', 'items.medication'])
+            ->orderByDesc('id')
+            ->limit(50)
+            ->get();
+
+        $appointments = Appointment::query()
+            ->where('patient_id', $patientId)
+            ->with(['doctor:id,name', 'department:id,name_ar,name_en', 'creator:id,name'])
+            ->orderByDesc('scheduled_at')
+            ->limit(50)
+            ->get()
+            ->map(fn (Appointment $appointment) => [
+                'id' => $appointment->id,
+                'appointment_number' => $appointment->appointment_number,
+                'patient_id' => $appointment->patient_id,
+                'doctor_id' => $appointment->doctor_id,
+                'doctor' => $appointment->doctor?->only(['id', 'name']),
+                'department_id' => $appointment->department_id,
+                'department' => $appointment->department?->only(['id', 'name_ar', 'name_en']),
+                'scheduled_at' => $appointment->scheduled_at?->toIso8601String(),
+                'scheduled_date' => $appointment->scheduled_at?->toDateString(),
+                'scheduled_time' => $appointment->scheduled_at?->format('H:i'),
+                'duration_minutes' => $appointment->duration_minutes,
+                'type' => $appointment->type,
+                'status' => $appointment->status,
+                'reason' => $appointment->reason,
+                'notes' => $appointment->notes,
+                'created_by' => $appointment->created_by,
+                'requested_by' => $appointment->creator?->name,
+                'created_at' => $appointment->created_at?->toIso8601String(),
+            ]);
+
+        return ApiResponse::success([
+            'lab_orders' => $labOrders,
+            'radiology_orders' => $radiologyOrders,
+            'prescriptions' => $prescriptions,
+            'appointments' => $appointments,
+        ]);
+    }
+
+    /**
+     * Reception services/tests requested for this patient, with the assigned
+     * doctor and nurse names. Used by the clinic page and the encounter tabs.
+     */
+    public function services(Encounter $encounter): JsonResponse
+    {
+        $items = ReceptionVisitItem::query()
+            ->whereHas('visit', fn ($query) => $query->where('patient_id', $encounter->patient_id))
+            ->with([
+                'doctor:id,name,username',
+                'nurse:id,name,username',
+                'visit:id,receipt_number,kind,patient_amount,paid_amount,branch_id,department_id',
+            ])
+            ->orderByDesc('id')
+            ->limit(200)
+            ->get();
+
+        $nurseIds = $items->flatMap(fn ($item) => $item->nurse_ids ?? [])->unique()->values();
+        $nurses = $nurseIds->isNotEmpty()
+            ? User::query()->whereIn('id', $nurseIds)->pluck('name', 'id')
+            : collect();
+
+        $rows = $items->map(fn ($item) => [
+            'id' => $item->id,
+            'visit_id' => $item->reception_visit_id,
+            'receipt_number' => $item->visit?->receipt_number,
+            'kind' => $item->type,
+            'code' => $item->code,
+            'name_ar' => $item->name_ar,
+            'name_en' => $item->name_en,
+            'price' => $item->price,
+            'net_price' => $item->net_price,
+            'patient_amount' => $item->patient_amount,
+            'paid_amount' => $item->paid_amount,
+            'doctor_id' => $item->doctor_id,
+            'doctor_name' => $item->doctor?->name ?: $item->doctor?->username,
+            'nurse_id' => $item->nurse_id,
+            'nurse_ids' => $item->nurse_ids ?? [],
+            'nurse_names' => collect($item->nurse_ids ?? [])
+                ->map(fn ($id) => $nurses[(int) $id] ?? null)
+                ->filter()
+                ->values(),
+            'is_paid' => round((float) $item->patient_amount - (float) $item->paid_amount, 2) <= 0.01,
+        ])->values();
+
+        return ApiResponse::success($rows);
+    }
+
+    /**
+     * Assign any doctor and/or nurses to a requested service, test or study.
+     */
+    public function assignService(Request $request, Encounter $encounter, ReceptionVisitItem $item): JsonResponse
+    {
+        $visit = $item->visit;
+        abort_if(! $visit || (int) $visit->patient_id !== (int) $encounter->patient_id, 404);
+
+        $data = $request->validate([
+            'doctor_id' => ['nullable', 'integer', Rule::exists('users', 'id')->where('is_active', true)],
+            'nurse_ids' => ['nullable', 'array'],
+            'nurse_ids.*' => ['integer', Rule::exists('users', 'id')->where('is_active', true)],
+        ]);
+
+        $nurseIds = array_values(array_unique(array_map('intval', $data['nurse_ids'] ?? [])));
+        $item->update([
+            'doctor_id' => ! empty($data['doctor_id']) ? (int) $data['doctor_id'] : null,
+            'nurse_ids' => $nurseIds,
+            'nurse_id' => $nurseIds[0] ?? null,
+        ]);
+
+        return ApiResponse::success([
+            'id' => $item->id,
+            'doctor_id' => $item->doctor_id,
+            'nurse_ids' => $item->nurse_ids ?? [],
+        ], 'Assignment saved.');
+    }
+
+    /**
+     * Doctor/nurse request for services, laboratory tests or radiology studies.
+     * The request becomes an unpaid reception visit so the receptionist can
+     * collect the patient share from the patient card.
+     */
+    public function requestItems(Request $request, Encounter $encounter, DoctorRequestService $requests): JsonResponse
+    {
+        abort_if($encounter->isSigned(), 422, 'This encounter is signed and cannot request new items.');
+
+        $data = $request->validate([
+            'items' => ['required', 'array', 'min:1'],
+            'items.*.type' => ['required', Rule::in(['service', 'lab', 'radiology'])],
+            'items.*.id' => ['required', 'integer'],
+            'items.*.doctor_id' => ['nullable', 'integer', Rule::exists('users', 'id')->where('is_active', true)],
+            'items.*.nurse_ids' => ['nullable', 'array'],
+            'items.*.nurse_ids.*' => ['integer', Rule::exists('users', 'id')->where('is_active', true)],
+        ]);
+
+        $visit = $requests->create($encounter, $data['items'], $request->user());
+
+        return ApiResponse::created(
+            $visit->load(['items', 'department:id,name_ar,name_en']),
+            'Request sent to reception.'
+        );
+    }
+
+    /**
+     * Catalog data for the doctor request modals: active services, lab tests
+     * and radiology studies with their prices.
+     */
+    public function catalogs(): JsonResponse
+    {
+        return ApiResponse::success([
+            'services' => Service::query()
+                ->where('is_active', true)
+                ->orderBy('name_ar')
+                ->get(['id', 'code', 'name_ar', 'name_en', 'category', 'price', 'revenue_account_id']),
+            'lab_tests' => LabTest::query()
+                ->where('is_active', true)
+                ->orderBy('name_ar')
+                ->get(['id', 'code', 'name_ar', 'name_en', 'category', 'unit', 'price']),
+            'radiology_studies' => RadiologyStudy::query()
+                ->where('is_active', true)
+                ->orderBy('name_ar')
+                ->get(['id', 'code', 'name_ar', 'name_en', 'modality', 'price']),
+        ]);
+    }
+
+    /**
+     * Issue the full patient medical file as a PDF containing every tab of the
+     * encounter: patient data, visits, history, examination, vitals, diagnoses,
+     * notes, laboratory, services, radiology, treatments and appointments.
+     */
+    public function medicalFile(Encounter $encounter): Response
+    {
+        $encounter->load([
+            'patient.allergies',
+            'patient.conditions',
+            'patient.insurances.provider:id,code,name',
+            'branch',
+            'department',
+            'doctor:id,name,job_title',
+            'nurse:id,name,job_title',
+            'vitalSigns' => fn ($query) => $query->latest('recorded_at'),
+            'vitalSigns.recordedBy:id,name',
+            'diagnoses.diagnosedBy:id,name',
+            'clinicalNotes.author:id,name',
+        ]);
+
+        $patientId = $encounter->patient_id;
+
+        $previousEncounters = Encounter::query()
+            ->where('patient_id', $patientId)
+            ->where('id', '!=', $encounter->id)
+            ->with(['department:id,name_ar,name_en', 'doctor:id,name'])
+            ->orderByDesc('started_at')
+            ->limit(15)
+            ->get();
+
+        $patientVitals = $encounter->patient
+            ? $encounter->patient->vitalSigns()
+                ->with(['recordedBy:id,name', 'encounter:id,encounter_number'])
+                ->orderByDesc('recorded_at')
+                ->limit(50)
+                ->get()
+            : collect();
+
+        $labOrders = LabOrder::query()
+            ->where('patient_id', $patientId)
+            ->where('encounter_id', $encounter->id)
+            ->with(['items.test', 'doctor:id,name'])
+            ->orderByDesc('id')
+            ->get();
+
+        $radiologyOrders = RadiologyOrder::query()
+            ->where('patient_id', $patientId)
+            ->where('encounter_id', $encounter->id)
+            ->with(['images', 'study', 'doctor:id,name', 'reporter:id,name'])
+            ->orderByDesc('id')
+            ->get();
+
+        $prescriptions = Prescription::query()
+            ->where('patient_id', $patientId)
+            ->where('encounter_id', $encounter->id)
+            ->with(['items.medication', 'doctor:id,name'])
+            ->orderByDesc('id')
+            ->get();
+
+        $appointments = Appointment::query()
+            ->where('patient_id', $patientId)
+            ->with(['doctor:id,name', 'department:id,name_ar,name_en'])
+            ->orderByDesc('scheduled_at')
+            ->limit(20)
+            ->get();
+
+        $visits = ReceptionVisit::query()
+            ->where('patient_id', $patientId)
+            ->with(['items.doctor:id,name'])
+            ->orderByDesc('created_at')
+            ->limit(20)
+            ->get();
+
+        $pdf = Pdf::loadView('encounters.medical-file', [
+            'encounter' => $encounter,
+            'patient' => $encounter->patient,
+            'previousEncounters' => $previousEncounters,
+            'patientVitals' => $patientVitals,
+            'labOrders' => $labOrders,
+            'radiologyOrders' => $radiologyOrders,
+            'prescriptions' => $prescriptions,
+            'appointments' => $appointments,
+            'visits' => $visits,
+        ]);
+
+        $pdf->setPaper('A4');
+
+        return $pdf->download('medical-file-'.$encounter->encounter_number.'.pdf');
+    }
+
+    /**
+     * @return array<string, mixed>|null
+     */
+    private function shiftBrief(ReceptionShift $shift): array
+    {
+        $shift->loadMissing(['opener:id,name,username']);
+
+        return [
+            'id' => $shift->id,
+            'shift_number' => $shift->shift_number,
+            'branch_id' => $shift->branch_id,
+            'shift_date' => $shift->shift_date?->toDateString(),
+            'status' => $shift->status,
+            'opened_at' => $shift->opened_at?->toIso8601String(),
+            'opened_by_name' => $shift->opener?->name ?: $shift->opener?->username,
+            'opening_balance' => $shift->opening_balance,
+        ];
     }
 }

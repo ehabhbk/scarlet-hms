@@ -37,6 +37,7 @@ class EncounterResource extends JsonResource
             'ended_at' => $this->ended_at?->toIso8601String(),
             'chief_complaint' => $this->chief_complaint,
             'history' => $this->history,
+            'history_data' => $this->history_data,
             'examination' => $this->examination,
             'assessment' => $this->assessment,
             'plan' => $this->plan,

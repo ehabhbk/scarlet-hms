@@ -81,6 +81,11 @@ class Appointment extends Model
         return $this->belongsTo(User::class, 'doctor_id');
     }
 
+    public function creator(): BelongsTo
+    {
+        return $this->belongsTo(User::class, 'created_by');
+    }
+
     public function queueTicket(): HasOne
     {
         return $this->hasOne(QueueTicket::class);
