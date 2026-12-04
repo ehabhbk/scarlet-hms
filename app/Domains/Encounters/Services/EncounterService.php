@@ -54,7 +54,7 @@ class EncounterService
                 'doctor_id' => $data['doctor_id'] ?? $actor->id,
                 'appointment_id' => $data['appointment_id'] ?? null,
                 'type' => $data['type'] ?? Encounter::TYPE_OUTPATIENT,
-                'status' => $data['status'] ?? Encounter::STATUS_IN_PROGRESS,
+                'status' => $data['status'] ?? Encounter::STATUS_OPEN,
                 'started_at' => $data['started_at'] ?? now(),
                 'chief_complaint' => $data['chief_complaint'] ?? null,
                 'history' => $data['history'] ?? null,

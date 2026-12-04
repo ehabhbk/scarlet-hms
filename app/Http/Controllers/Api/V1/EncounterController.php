@@ -375,20 +375,16 @@ class EncounterController extends Controller
             ->with([
                 'doctor:id,name,username',
                 'nurse:id,name,username',
-                'visit:id,receipt_number,kind,patient_amount,paid_amount,branch_id,department_id,created_at',
+                'visit:id,receipt_number,kind,patient_amount,branch_id,department_id,created_at',
             ]);
 
         // When the encounter page asks for the current visit, keep doctor
-        // requests linked to this encounter plus reception items collected on
-        // the same day the visit started.
+        // requests linked to this encounter plus reception-registered items
+        // for the same patient that are not linked to another encounter.
         if ($request->boolean('current')) {
-            $visitDate = optional($encounter->started_at)->toDateString() ?: now()->toDateString();
-            $query->where(function ($query) use ($encounter, $visitDate) {
+            $query->where(function ($query) use ($encounter) {
                 $query->where('encounter_id', $encounter->id)
-                    ->orWhere(function ($query) use ($visitDate) {
-                        $query->whereNull('encounter_id')
-                            ->whereHas('visit', fn ($visit) => $visit->whereDate('created_at', $visitDate));
-                    });
+                    ->orWhereNull('encounter_id');
             });
         }
 
