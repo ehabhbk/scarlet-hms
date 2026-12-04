@@ -22,16 +22,19 @@ use App\Domains\Reception\Models\ReceptionVisitItem;
 use App\Domains\Reception\Services\DoctorRequestService;
 use App\Domains\Scheduling\Models\Appointment;
 use App\Domains\Services\Models\Service;
+use App\Domains\Settings\Models\Setting;
 use App\Http\Controllers\Controller;
 use App\Http\Resources\ClinicalNoteResource;
 use App\Http\Resources\DiagnosisResource;
 use App\Http\Resources\EncounterResource;
 use App\Http\Resources\VitalSignResource;
 use App\Support\Http\ApiResponse;
-use Barryvdh\DomPDF\Facade\Pdf;
+use Mpdf\Mpdf;
+use Mpdf\Output\Destination;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Http\Response;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\Rule;
 
 class EncounterController extends Controller
@@ -300,7 +303,14 @@ class EncounterController extends Controller
 
         $labOrders = LabOrder::query()
             ->where('patient_id', $patientId)
-            ->with(['doctor:id,name', 'items.test'])
+            ->with([
+                'doctor:id,name',
+                'branch:id,code,name_ar,name_en',
+                'items.test.parameters',
+                'items.values.parameter',
+                'items.enteredByUser:id,name',
+                'items.approvedByUser:id,name',
+            ])
             ->orderByDesc('id')
             ->limit(50)
             ->get();
@@ -358,15 +368,31 @@ class EncounterController extends Controller
      * Reception services/tests requested for this patient, with the assigned
      * doctor and nurse names. Used by the clinic page and the encounter tabs.
      */
-    public function services(Encounter $encounter): JsonResponse
+    public function services(Request $request, Encounter $encounter): JsonResponse
     {
-        $items = ReceptionVisitItem::query()
+        $query = ReceptionVisitItem::query()
             ->whereHas('visit', fn ($query) => $query->where('patient_id', $encounter->patient_id))
             ->with([
                 'doctor:id,name,username',
                 'nurse:id,name,username',
-                'visit:id,receipt_number,kind,patient_amount,paid_amount,branch_id,department_id',
-            ])
+                'visit:id,receipt_number,kind,patient_amount,paid_amount,branch_id,department_id,created_at',
+            ]);
+
+        // When the encounter page asks for the current visit, keep doctor
+        // requests linked to this encounter plus reception items collected on
+        // the same day the visit started.
+        if ($request->boolean('current')) {
+            $visitDate = optional($encounter->started_at)->toDateString() ?: now()->toDateString();
+            $query->where(function ($query) use ($encounter, $visitDate) {
+                $query->where('encounter_id', $encounter->id)
+                    ->orWhere(function ($query) use ($visitDate) {
+                        $query->whereNull('encounter_id')
+                            ->whereHas('visit', fn ($visit) => $visit->whereDate('created_at', $visitDate));
+                    });
+            });
+        }
+
+        $items = $query
             ->orderByDesc('id')
             ->limit(200)
             ->get();
@@ -385,9 +411,11 @@ class EncounterController extends Controller
             'name_ar' => $item->name_ar,
             'name_en' => $item->name_en,
             'price' => $item->price,
+            'quantity' => (int) $item->quantity,
             'net_price' => $item->net_price,
             'patient_amount' => $item->patient_amount,
             'paid_amount' => $item->paid_amount,
+            'requested_by' => $item->requested_by,
             'doctor_id' => $item->doctor_id,
             'doctor_name' => $item->doctor?->name ?: $item->doctor?->username,
             'nurse_id' => $item->nurse_id,
@@ -443,6 +471,7 @@ class EncounterController extends Controller
             'items' => ['required', 'array', 'min:1'],
             'items.*.type' => ['required', Rule::in(['service', 'lab', 'radiology'])],
             'items.*.id' => ['required', 'integer'],
+            'items.*.quantity' => ['nullable', 'integer', 'min:1', 'max:50'],
             'items.*.doctor_id' => ['nullable', 'integer', Rule::exists('users', 'id')->where('is_active', true)],
             'items.*.nurse_ids' => ['nullable', 'array'],
             'items.*.nurse_ids.*' => ['integer', Rule::exists('users', 'id')->where('is_active', true)],
@@ -454,6 +483,46 @@ class EncounterController extends Controller
             $visit->load(['items', 'department:id,name_ar,name_en']),
             'Request sent to reception.'
         );
+    }
+
+    /**
+     * Delete a doctor-requested item that has not been paid yet. Only the user
+     * who created the request can delete it.
+     */
+    public function deleteRequest(Request $request, Encounter $encounter, ReceptionVisitItem $item): JsonResponse
+    {
+        $visit = $item->visit;
+        abort_if(! $visit || (int) $visit->patient_id !== (int) $encounter->patient_id, 404);
+
+        $isOwner = (int) ($item->requested_by ?? 0) === (int) $request->user()->id;
+        abort_unless($isOwner, 403, 'You can only delete requests you created.');
+
+        abort_if((float) $item->paid_amount > 0.009, 422, 'A paid request cannot be deleted.');
+
+        DB::transaction(function () use ($item, $visit) {
+            if ($item->type === ReceptionVisitItem::TYPE_LAB && $item->reference_id) {
+                LabOrder::query()->whereKey($item->reference_id)->delete();
+            }
+            if ($item->type === ReceptionVisitItem::TYPE_RADIOLOGY && $item->reference_id) {
+                RadiologyOrder::query()->whereKey($item->reference_id)->delete();
+            }
+
+            $item->delete();
+
+            $remaining = $visit->items()->count();
+            if ($remaining === 0) {
+                $visit->delete();
+            } else {
+                $gross = round((float) $visit->items()->sum(DB::raw('price * quantity')), 2);
+                $visit->update([
+                    'service_price' => $gross,
+                    'amount' => $gross,
+                    'patient_amount' => $gross,
+                ]);
+            }
+        });
+
+        return ApiResponse::success(null, 'Request deleted.');
     }
 
     /**
@@ -552,7 +621,22 @@ class EncounterController extends Controller
             ->limit(20)
             ->get();
 
-        $pdf = Pdf::loadView('encounters.medical-file', [
+        $settings = Setting::query()
+            ->get(['key', 'value'])
+            ->mapWithKeys(fn (Setting $setting) => [
+                $setting->key => $setting->value['value'] ?? null,
+            ])
+            ->all();
+
+        $logo = trim((string) ($settings['hospital_logo_url'] ?? ''));
+        if ($logo !== '' && ! preg_match('#^(https?:)?//#i', $logo) && ! str_starts_with($logo, 'data:')) {
+            $candidate = public_path(ltrim($logo, '/'));
+            if (is_file($candidate)) {
+                $logo = $candidate;
+            }
+        }
+
+        $html = view('encounters.medical-file', [
             'encounter' => $encounter,
             'patient' => $encounter->patient,
             'previousEncounters' => $previousEncounters,
@@ -562,11 +646,33 @@ class EncounterController extends Controller
             'prescriptions' => $prescriptions,
             'appointments' => $appointments,
             'visits' => $visits,
+            'settings' => $settings,
+            'logo' => $logo,
+        ])->render();
+
+        $tempDir = storage_path('app/mpdf');
+        if (! is_dir($tempDir)) {
+            @mkdir($tempDir, 0777, true);
+        }
+
+        $mpdf = new Mpdf([
+            'mode' => 'utf-8',
+            'format' => 'A4',
+            'tempDir' => $tempDir,
+            'default_font' => 'dejavusans',
+            'default_font_size' => 10,
         ]);
+        $mpdf->autoScriptToLang = true;
+        $mpdf->autoLangToFont = true;
+        $mpdf->SetDirectionality('rtl');
+        $mpdf->WriteHTML($html);
 
-        $pdf->setPaper('A4');
+        $filename = 'medical-file-'.$encounter->encounter_number.'.pdf';
 
-        return $pdf->download('medical-file-'.$encounter->encounter_number.'.pdf');
+        return response($mpdf->Output($filename, Destination::STRING_RETURN), 200, [
+            'Content-Type' => 'application/pdf',
+            'Content-Disposition' => 'attachment; filename="'.$filename.'"',
+        ]);
     }
 
     /**

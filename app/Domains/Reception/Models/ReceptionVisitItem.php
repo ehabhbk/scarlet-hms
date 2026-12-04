@@ -19,7 +19,7 @@ class ReceptionVisitItem extends Model
         'name_en', 'price', 'discount_type', 'discount_value', 'discount_amount',
         'net_price', 'patient_amount', 'paid_amount', 'insurance_amount', 'discounted_by',
         'quantity', 'reference_number', 'revenue_account_id',
-        'doctor_id', 'nurse_id', 'nurse_ids', 'encounter_id',
+        'doctor_id', 'nurse_id', 'nurse_ids', 'encounter_id', 'requested_by',
     ];
 
     protected function casts(): array

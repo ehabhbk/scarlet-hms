@@ -39,6 +39,7 @@ class EncounterResource extends JsonResource
             'history' => $this->history,
             'history_data' => $this->history_data,
             'examination' => $this->examination,
+            'examination_data' => $this->examination_data,
             'assessment' => $this->assessment,
             'plan' => $this->plan,
             'disposition' => $this->disposition,

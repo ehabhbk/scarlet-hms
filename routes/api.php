@@ -300,6 +300,9 @@ Route::prefix('v1')->group(function () {
         Route::patch('encounters/{encounter}/services/{item}', [EncounterController::class, 'assignService'])
             ->middleware('permission:encounters.update')
             ->name('api.encounters.services.assign');
+        Route::delete('encounters/{encounter}/services/{item}', [EncounterController::class, 'deleteRequest'])
+            ->middleware('permission:encounters.update')
+            ->name('api.encounters.services.delete');
         Route::get('encounters/{encounter}', [EncounterController::class, 'show'])
             ->middleware('permission:encounters.view')
             ->name('api.encounters.show');

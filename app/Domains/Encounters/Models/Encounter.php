@@ -56,6 +56,7 @@ class Encounter extends Model
         'history',
         'history_data',
         'examination',
+        'examination_data',
         'assessment',
         'plan',
         'disposition',
@@ -71,6 +72,7 @@ class Encounter extends Model
             'ended_at' => 'datetime',
             'signed_at' => 'datetime',
             'history_data' => 'array',
+            'examination_data' => 'array',
         ];
     }
 

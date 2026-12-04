@@ -44,6 +44,7 @@ class MetaController extends Controller
                 'branch:id,name_ar,name_en',
                 'department:id,name_ar,name_en',
                 'salaryAccount:id,code,name_ar,name_en',
+                'roles:id,name',
             ])
             ->where('is_active', true)
             ->whereHas('roles', fn ($query) => $query->whereIn('name', ['doctor', 'medical_director', 'nurse']))
@@ -65,20 +66,28 @@ class MetaController extends Controller
             'user' => new UserResource($user),
             'branches' => BranchResource::collection($branches),
             'departments' => DepartmentResource::collection($departments),
-            'doctors' => $doctors->map(fn (User $doctor) => [
-                'id' => $doctor->id,
-                'name' => $doctor->name,
-                'job_title' => $doctor->job_title,
-                'staff_type' => $doctor->staff_type,
-                'specialty' => $doctor->specialty,
-                'salary_mode' => $doctor->salary_mode,
-                'salary_account_id' => $doctor->salary_account_id,
-                'salary_account' => $doctor->salaryAccount?->only(['id', 'code', 'name_ar', 'name_en']),
-                'branch_id' => $doctor->branch_id,
-                'department_id' => $doctor->department_id,
-                'branch' => $doctor->branch?->only(['id', 'name_ar', 'name_en']),
-                'department' => $doctor->department?->only(['id', 'name_ar', 'name_en']),
-            ])->values(),
+            'doctors' => $doctors->map(function (User $doctor) {
+                $roleNames = $doctor->roles->pluck('name')->all();
+                $staffType = $doctor->staff_type
+                    ?: (in_array('nurse', $roleNames, true) ? 'nurse'
+                        : (array_intersect($roleNames, ['doctor', 'medical_director']) ? 'doctor' : null));
+
+                return [
+                    'id' => $doctor->id,
+                    'name' => $doctor->name,
+                    'job_title' => $doctor->job_title,
+                    'staff_type' => $staffType,
+                    'specialty' => $doctor->specialty,
+                    'salary_mode' => $doctor->salary_mode,
+                    'salary_account_id' => $doctor->salary_account_id,
+                    'salary_account' => $doctor->salaryAccount?->only(['id', 'code', 'name_ar', 'name_en']),
+                    'branch_id' => $doctor->branch_id,
+                    'department_id' => $doctor->department_id,
+                    'branch' => $doctor->branch?->only(['id', 'name_ar', 'name_en']),
+                    'department' => $doctor->department?->only(['id', 'name_ar', 'name_en']),
+                    'roles' => $roleNames,
+                ];
+            })->values(),
             'roles' => RoleResource::collection($roles),
             'permissions' => PermissionResource::collection(
                 Permission::query()->orderBy('module')->orderBy('name')->get()

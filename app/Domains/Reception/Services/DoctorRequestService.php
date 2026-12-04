@@ -121,6 +121,9 @@ class DoctorRequestService
             ]);
 
             foreach ($prepared['items'] as $line) {
+                $quantity = max(1, (int) ($line['quantity'] ?? 1));
+                $unitPrice = round((float) $line['price'], 2);
+                $lineTotal = round($unitPrice * $quantity, 2);
                 $referenceId = $line['reference_id'];
                 $referenceNumber = null;
 
@@ -168,21 +171,22 @@ class DoctorRequestService
                     'code' => $line['code'],
                     'name_ar' => $line['name_ar'],
                     'name_en' => $line['name_en'],
-                    'price' => $line['price'],
+                    'price' => $unitPrice,
                     'discount_type' => null,
                     'discount_value' => 0,
                     'discount_amount' => 0,
-                    'net_price' => $line['price'],
-                    'patient_amount' => $line['price'],
+                    'net_price' => $lineTotal,
+                    'patient_amount' => $lineTotal,
                     'paid_amount' => 0,
                     'insurance_amount' => 0,
-                    'quantity' => 1,
+                    'quantity' => $quantity,
                     'reference_number' => $referenceNumber,
                     'revenue_account_id' => $line['revenue_account_id'],
                     'doctor_id' => $line['doctor_id'],
                     'nurse_id' => $line['nurse_ids'][0] ?? null,
                     'nurse_ids' => $line['nurse_ids'],
                     'encounter_id' => $encounter->id,
+                    'requested_by' => $actor->id,
                 ]);
             }
 
@@ -212,6 +216,7 @@ class DoctorRequestService
             $assignments[$type.':'.$id] = [
                 'doctor_id' => ! empty($line['doctor_id']) ? (int) $line['doctor_id'] : ($encounter->doctor_id ?: $session->doctor_id),
                 'nurse_ids' => $nurseIds ?: ($encounter->nurse_id ? [(int) $encounter->nurse_id] : ($session->nurse_id ? [(int) $session->nurse_id] : [])),
+                'quantity' => max(1, (int) ($line['quantity'] ?? 1)),
             ];
 
             match ($type) {
@@ -254,6 +259,7 @@ class DoctorRequestService
                 'revenue_account_id' => $service->revenue_account_id ?: $serviceAccount,
                 'doctor_id' => $assignment['doctor_id'] ?? null,
                 'nurse_ids' => $assignment['nurse_ids'] ?? [],
+                'quantity' => $assignment['quantity'] ?? 1,
             ];
         }
 
@@ -275,6 +281,7 @@ class DoctorRequestService
                 'revenue_account_id' => $labAccount,
                 'doctor_id' => $assignment['doctor_id'] ?? null,
                 'nurse_ids' => $assignment['nurse_ids'] ?? [],
+                'quantity' => $assignment['quantity'] ?? 1,
             ];
         }
 
@@ -296,6 +303,7 @@ class DoctorRequestService
                 'revenue_account_id' => $radiologyAccount,
                 'doctor_id' => $assignment['doctor_id'] ?? null,
                 'nurse_ids' => $assignment['nurse_ids'] ?? [],
+                'quantity' => $assignment['quantity'] ?? 1,
             ];
         }
 
@@ -307,3 +315,4 @@ class DoctorRequestService
         return Account::query()->where('code', $code)->where('is_active', true)->value('id');
     }
 }
+
