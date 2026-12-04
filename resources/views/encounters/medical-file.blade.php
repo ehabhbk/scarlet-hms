@@ -10,7 +10,7 @@
         }
 
         * {
-            font-family: xbriyaz, dejavusans, sans-serif;
+            font-family: dejavusans, sans-serif;
         }
 
         body {
