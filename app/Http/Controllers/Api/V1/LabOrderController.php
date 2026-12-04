@@ -137,20 +137,17 @@ class LabOrderController extends Controller
             ->get()
             ->keyBy('reference_id');
 
-        $unpaidOrderIds = $visitItems
-            ->filter(fn (ReceptionVisitItem $visitItem) => $this->invoiceIsUnpaid($visitItem->visit?->invoice))
-            ->pluck('reference_id')
-            ->flip();
-
         // Expose the device assigned to each test and whether its visit is paid,
         // so the UI never asks the user to choose one or guess the payment state.
-        $orders->each(function (LabOrder $order) use ($unpaidOrderIds): void {
-            $order->items->each(function (LabOrderItem $item) use ($unpaidOrderIds): void {
+        $orders->each(function (LabOrder $order) use ($visitItems): void {
+            $visitItem = $visitItems->get($order->id);
+            $isPaid = $this->receptionItemIsPaid($visitItem);
+            $order->items->each(function (LabOrderItem $item) use ($isPaid): void {
                 $item->setRelation(
                     'assigned_device',
                     $item->test->devices->firstWhere('status', 'active'),
                 );
-                $item->setAttribute('is_paid', ! $unpaidOrderIds->has($item->lab_order_id));
+                $item->setAttribute('is_paid', $isPaid);
             });
         });
 
@@ -165,7 +162,9 @@ class LabOrderController extends Controller
             ->groupBy('patient_id');
 
         $rows = $orders->map(function (LabOrder $order) use ($visitItems, $policies): array {
-            $invoice = $visitItems->get($order->id)?->visit?->invoice;
+            $visitItem = $visitItems->get($order->id);
+            $invoice = $visitItem?->visit?->invoice;
+            $isPaid = $this->receptionItemIsPaid($visitItem);
             $policy = $policies->get($order->patient_id)?->first();
 
             return [
@@ -186,12 +185,19 @@ class LabOrderController extends Controller
                     && $order->items->every(fn (LabOrderItem $item) => $item->status === LabOrderItem::STATUS_APPROVED),
                 'payment' => $invoice ? [
                     'invoice_number' => $invoice->invoice_number,
-                    'status' => $invoice->status,
+                    'status' => $isPaid ? Invoice::STATUS_PAID : $invoice->status,
                     'total' => $invoice->total,
-                    'paid' => $invoice->paid,
-                    'balance' => $invoice->balance,
+                    'paid' => $isPaid ? $invoice->total : $invoice->paid,
+                    'balance' => $isPaid ? 0 : $invoice->balance,
                     'currency' => $invoice->currency,
-                ] : null,
+                ] : ($visitItem ? [
+                    'invoice_number' => $visitItem->visit?->receipt_number,
+                    'status' => $isPaid ? Invoice::STATUS_PAID : Invoice::STATUS_ISSUED,
+                    'total' => (float) ($visitItem->patient_amount ?? 0),
+                    'paid' => (float) ($visitItem->paid_amount ?? 0),
+                    'balance' => max(0, (float) ($visitItem->patient_amount ?? 0) - (float) ($visitItem->paid_amount ?? 0)),
+                    'currency' => 'SDG',
+                ] : null),
                 'insurance' => $policy ? [
                     'provider' => $policy->provider,
                     'policy_number' => $policy->policy_number,
@@ -230,12 +236,12 @@ class LabOrderController extends Controller
 
         $patientIds = $orders->pluck('patient_id')->unique()->all();
 
-        $invoices = Invoice::query()
-            ->whereIn('patient_id', $patientIds)
-            ->where('status', '!=', Invoice::STATUS_CANCELLED)
-            ->orderByDesc('id')
+        $visitItems = ReceptionVisitItem::query()
+            ->with('visit.invoice')
+            ->where('type', ReceptionVisitItem::TYPE_LAB)
+            ->whereIn('reference_id', $orders->pluck('id'))
             ->get()
-            ->groupBy('patient_id');
+            ->keyBy('reference_id');
 
         $policies = PatientInsurance::query()
             ->with('provider:id,code,name,coverage_percent')
@@ -245,8 +251,12 @@ class LabOrderController extends Controller
             ->get()
             ->groupBy('patient_id');
 
-        $rows = $orders->map(function (LabOrder $order) use ($invoices, $policies): array {
-            $invoice = $invoices->get($order->patient_id)?->first();
+        $rows = $orders->map(function (LabOrder $order) use ($visitItems, $policies): array {
+            $visitItem = $visitItems->get($order->id);
+            $invoice = $visitItem?->visit?->invoice;
+            $isPaid = $this->receptionItemIsPaid($visitItem);
+            $order->items->each(fn (LabOrderItem $item) => $item->setAttribute('is_paid', $isPaid));
+
             $policy = $policies->get($order->patient_id)?->first();
             $collected = $order->items->filter(fn (LabOrderItem $item) => $item->sample_collected_at !== null);
             $pending = $order->items->count() - $collected->count();
@@ -276,12 +286,19 @@ class LabOrderController extends Controller
                 'first_collected_at' => $collected->min('sample_collected_at'),
                 'payment' => $invoice ? [
                     'invoice_number' => $invoice->invoice_number,
-                    'status' => $invoice->status,
+                    'status' => $isPaid ? Invoice::STATUS_PAID : $invoice->status,
                     'total' => $invoice->total,
-                    'paid' => $invoice->paid,
-                    'balance' => $invoice->balance,
+                    'paid' => $isPaid ? $invoice->total : $invoice->paid,
+                    'balance' => $isPaid ? 0 : $invoice->balance,
                     'currency' => $invoice->currency,
-                ] : null,
+                ] : ($visitItem ? [
+                    'invoice_number' => $visitItem->visit?->receipt_number,
+                    'status' => $isPaid ? Invoice::STATUS_PAID : Invoice::STATUS_ISSUED,
+                    'total' => (float) ($visitItem->patient_amount ?? 0),
+                    'paid' => (float) ($visitItem->paid_amount ?? 0),
+                    'balance' => max(0, (float) ($visitItem->patient_amount ?? 0) - (float) ($visitItem->paid_amount ?? 0)),
+                    'currency' => 'SDG',
+                ] : null),
                 'insurance' => $policy ? [
                     'provider' => $policy->provider,
                     'policy_number' => $policy->policy_number,
@@ -706,12 +723,28 @@ class LabOrderController extends Controller
             ->where('reference_id', $order->id)
             ->first();
 
-        // Standalone lab orders are not tied to a reception invoice.
+        return ! $this->receptionItemIsPaid($visitItem);
+    }
+
+    private function receptionItemIsPaid(?ReceptionVisitItem $visitItem): bool
+    {
+        // Standalone lab orders not tied to a reception item are not blocked.
         if (! $visitItem) {
-            return false;
+            return true;
         }
 
-        return $this->invoiceIsUnpaid($visitItem->visit?->invoice);
+        $paidAmount = round((float) $visitItem->paid_amount, 2);
+        $patientAmount = round((float) ($visitItem->patient_amount ?? $visitItem->net_price ?? $visitItem->price ?? 0), 2);
+        if ($patientAmount <= 0.01 || $paidAmount + 0.01 >= $patientAmount) {
+            return true;
+        }
+
+        $invoice = $visitItem->visit?->invoice;
+        if ($invoice && $invoice->status === Invoice::STATUS_PAID && (float) $invoice->balance <= 0.01) {
+            return true;
+        }
+
+        return false;
     }
 
     private function invoiceIsUnpaid(?Invoice $invoice): bool

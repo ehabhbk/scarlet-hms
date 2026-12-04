@@ -9,6 +9,7 @@ use App\Domains\Radiology\Models\RadiologyDevice;
 use App\Domains\Radiology\Models\RadiologyDeviceMessage;
 use App\Domains\Radiology\Models\RadiologyImage;
 use App\Domains\Radiology\Models\RadiologyOrder;
+use App\Domains\Reception\Models\ReceptionVisitItem;
 use App\Http\Controllers\Controller;
 use App\Support\Http\ApiResponse;
 use App\Support\Sequences\SequenceService;
@@ -66,12 +67,12 @@ class RadiologyOrderController extends Controller
 
         $patientIds = $orders->pluck('patient_id')->unique()->all();
 
-        $invoices = Invoice::query()
-            ->whereIn('patient_id', $patientIds)
-            ->where('status', '!=', Invoice::STATUS_CANCELLED)
-            ->orderByDesc('id')
+        $visitItems = ReceptionVisitItem::query()
+            ->with('visit.invoice')
+            ->where('type', ReceptionVisitItem::TYPE_RADIOLOGY)
+            ->whereIn('reference_id', $orders->pluck('id'))
             ->get()
-            ->groupBy('patient_id');
+            ->keyBy('reference_id');
 
         $policies = PatientInsurance::query()
             ->with('provider:id,code,name,coverage_percent')
@@ -81,8 +82,10 @@ class RadiologyOrderController extends Controller
             ->get()
             ->groupBy('patient_id');
 
-        $rows = $orders->map(function (RadiologyOrder $order) use ($invoices, $policies): array {
-            $invoice = $invoices->get($order->patient_id)?->first();
+        $rows = $orders->map(function (RadiologyOrder $order) use ($visitItems, $policies): array {
+            $visitItem = $visitItems->get($order->id);
+            $invoice = $visitItem?->visit?->invoice;
+            $isPaid = $this->receptionItemIsPaid($visitItem);
             $policy = $policies->get($order->patient_id)?->first();
 
             return [
@@ -107,14 +110,22 @@ class RadiologyOrderController extends Controller
                 'printer' => $order->printer,
                 'report' => $order->report,
                 'result_status' => $this->resultStatus($order),
+                'is_paid' => $isPaid,
                 'payment' => $invoice ? [
                     'invoice_number' => $invoice->invoice_number,
-                    'status' => $invoice->status,
+                    'status' => $isPaid ? Invoice::STATUS_PAID : $invoice->status,
                     'total' => $invoice->total,
-                    'paid' => $invoice->paid,
-                    'balance' => $invoice->balance,
+                    'paid' => $isPaid ? $invoice->total : $invoice->paid,
+                    'balance' => $isPaid ? 0 : $invoice->balance,
                     'currency' => $invoice->currency,
-                ] : null,
+                ] : ($visitItem ? [
+                    'invoice_number' => $visitItem->visit?->receipt_number,
+                    'status' => $isPaid ? Invoice::STATUS_PAID : Invoice::STATUS_PENDING,
+                    'total' => (float) ($visitItem->patient_amount ?? 0),
+                    'paid' => (float) ($visitItem->paid_amount ?? 0),
+                    'balance' => max(0, (float) ($visitItem->patient_amount ?? 0) - (float) ($visitItem->paid_amount ?? 0)),
+                    'currency' => 'SDG',
+                ] : null),
                 'insurance' => $policy ? [
                     'provider' => $policy->provider,
                     'policy_number' => $policy->policy_number,
@@ -285,6 +296,26 @@ class RadiologyOrderController extends Controller
         return Storage::disk($image->disk)->download($image->path, basename($image->path), [
             'Content-Type' => $image->mime_type,
         ]);
+    }
+
+    private function receptionItemIsPaid(?ReceptionVisitItem $visitItem): bool
+    {
+        if (! $visitItem) {
+            return true;
+        }
+
+        $paidAmount = round((float) $visitItem->paid_amount, 2);
+        $patientAmount = round((float) ($visitItem->patient_amount ?? $visitItem->net_price ?? $visitItem->price ?? 0), 2);
+        if ($patientAmount <= 0.01 || $paidAmount + 0.01 >= $patientAmount) {
+            return true;
+        }
+
+        $invoice = $visitItem->visit?->invoice;
+        if ($invoice && $invoice->status === Invoice::STATUS_PAID && (float) $invoice->balance <= 0.01) {
+            return true;
+        }
+
+        return false;
     }
 
     private function resultStatus(RadiologyOrder $order): string
