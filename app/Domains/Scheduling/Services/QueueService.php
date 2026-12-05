@@ -319,7 +319,8 @@ class QueueService
     }
 
     /**
-     * Privacy-safe waiting room payload (no patient identifiers).
+     * Waiting room payload used by the display screen to announce patients
+     * (includes the patient's name, department and doctor in Arabic).
      *
      * @return array<string, mixed>
      */
@@ -333,7 +334,11 @@ class QueueService
             ->value('id');
 
         $tickets = QueueTicket::query()
-            ->with(['department:id,name_ar,name_en', 'doctor:id,name'])
+            ->with([
+                'patient:id,mrn,first_name_ar,last_name_ar,first_name_en,last_name_en',
+                'department:id,name_ar,name_en',
+                'doctor:id,name',
+            ])
             ->where('branch_id', $branchId)
             ->whereDate('queue_date', $date)
             ->when($shiftId, fn ($q) => $q->where(function ($query) use ($shiftId) {
@@ -350,14 +355,30 @@ class QueueService
             ->orderBy('number')
             ->get();
 
-        $called = $tickets->whereIn('status', [QueueTicket::STATUS_CALLED, QueueTicket::STATUS_IN_PROGRESS])->values();
+        // The most recent call/start is the one being announced, so a patient
+        // whose visit was just started from the clinic becomes the call card
+        // even when another patient is still being served in the department.
+        $called = $tickets
+            ->whereIn('status', [QueueTicket::STATUS_CALLED, QueueTicket::STATUS_IN_PROGRESS])
+            ->sortByDesc(fn (QueueTicket $ticket) => max(
+                $ticket->started_at?->getTimestamp() ?? 0,
+                $ticket->called_at?->getTimestamp() ?? 0,
+            ))
+            ->values();
         $waiting = $tickets->where('status', QueueTicket::STATUS_WAITING)->values();
+
+        // The first patient in line is announced immediately even before a
+        // doctor explicitly calls them, so registration order drives the board.
+        $current = $called->first() ?? $waiting->first();
+        $next = $called->isNotEmpty()
+            ? $waiting
+            : $waiting->slice(1)->values();
 
         return [
             'date' => $date,
-            'current' => $called->first() ? $this->publicTicket($called->first()) : null,
+            'current' => $current ? $this->publicTicket($current) : null,
             'called' => $called->take(5)->map(fn ($ticket) => $this->publicTicket($ticket))->values(),
-            'next' => $waiting->take(6)->map(fn ($ticket) => $this->publicTicket($ticket))->values(),
+            'next' => $next->take(6)->map(fn ($ticket) => $this->publicTicket($ticket))->values(),
             'waiting_count' => $waiting->count(),
         ];
     }
@@ -373,6 +394,9 @@ class QueueService
             'status' => $ticket->status,
             'priority' => $ticket->priority,
             'called_at' => $ticket->called_at?->toIso8601String(),
+            'patient_name' => $ticket->patient?->display_name,
+            'patient_name_ar' => $ticket->patient?->full_name_ar,
+            'patient_name_en' => $ticket->patient?->full_name_en,
             'department_ar' => $ticket->department?->name_ar,
             'department_en' => $ticket->department?->name_en,
             'doctor' => $ticket->doctor?->name,

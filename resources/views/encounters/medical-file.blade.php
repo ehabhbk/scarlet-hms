@@ -397,7 +397,7 @@
     <table class="kv">
         <tr>
             <td class="label">الشكوى الحالية</td>
-            <td colspan="3">{{ ($history['current_complaint'] ?? null) ?: ($encounter->chief_complaint ?: '—') }}</td>
+            <td colspan="3">{{ data_get($history, 'current_complaint') ?: '—' }}</td>
         </tr>
         <tr>
             <td class="label">مكان الألم</td>
@@ -496,7 +496,6 @@
                 <th>الوزن</th>
                 <th>الطول</th>
                 <th>الألم</th>
-                <th>المسجل</th>
             </tr>
         </thead>
         <tbody>
@@ -511,10 +510,9 @@
                     <td>{{ $vital->weight_kg ?? '—' }}</td>
                     <td>{{ $vital->height_cm ?? '—' }}</td>
                     <td>{{ $vital->pain_score ?? '—' }}</td>
-                    <td>{{ $vital->recordedBy?->name ?? '—' }}</td>
                 </tr>
             @empty
-                <tr><td colspan="10" class="empty">لا توجد علامات حيوية مسجلة</td></tr>
+                <tr><td colspan="9" class="empty">لا توجد علامات حيوية مسجلة</td></tr>
             @endforelse
         </tbody>
     </table>
@@ -574,30 +572,6 @@
         </table>
     @empty
         <p class="empty">لا توجد طلبات مختبر لهذه الزيارة</p>
-    @endforelse
-
-    <div class="section-title">الخدمات والمدفوعات</div>
-    @forelse ($visits as $visit)
-        @if ($visit->items->isNotEmpty())
-            <h3>إيصال {{ $visit->receipt_number }} — {{ optional($visit->created_at)->format('Y-m-d H:i') }}</h3>
-            <table class="data">
-                <thead><tr><th>الصنف</th><th>النوع</th><th>الكمية</th><th>السعر</th><th>المدفوع</th><th>الطبيب</th></tr></thead>
-                <tbody>
-                    @foreach ($visit->items as $item)
-                        <tr>
-                            <td>{{ $item->name_ar ?: $item->name_en }}</td>
-                            <td>{{ $item->type }}</td>
-                            <td>{{ $item->quantity ?? 1 }}</td>
-                            <td>{{ $item->price }}</td>
-                            <td>{{ $item->paid_amount }}</td>
-                            <td>{{ $item->doctor?->name ?? '—' }}</td>
-                        </tr>
-                    @endforeach
-                </tbody>
-            </table>
-        @endif
-    @empty
-        <p class="empty">لا توجد خدمات مسجلة</p>
     @endforelse
 
     <div class="section-title">الأشعة</div>

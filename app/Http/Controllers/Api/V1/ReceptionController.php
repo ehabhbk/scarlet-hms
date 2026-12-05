@@ -674,18 +674,31 @@ class ReceptionController extends Controller
                 'notes' => $data['notes'] ?? null,
             ]);
 
-            if ($gross > 0 && $revenueAccount) {
-                $doctorId = ! empty($data['doctor_id']) ? (int) $data['doctor_id'] : ($session->doctor_id ?: null);
-                $nurseIds = array_values(array_unique(array_map('intval', $data['nurse_ids'] ?? [])));
-                if (! empty($data['nurse_id']) && ! in_array((int) $data['nurse_id'], $nurseIds, true)) {
-                    $nurseIds[] = (int) $data['nurse_id'];
-                }
-                if ($nurseIds === [] && $session->nurse_id) {
-                    $nurseIds[] = (int) $session->nurse_id;
-                }
-                $nurseId = $nurseIds[0] ?? null;
-                $encounter = $this->createServiceEncounter($visit, $doctorId, $nurseId, $actor, $service->name_ar);
+            $doctorId = ! empty($data['doctor_id']) ? (int) $data['doctor_id'] : ($session->doctor_id ?: null);
+            $nurseIds = array_values(array_unique(array_map('intval', $data['nurse_ids'] ?? [])));
+            if (! empty($data['nurse_id']) && ! in_array((int) $data['nurse_id'], $nurseIds, true)) {
+                $nurseIds[] = (int) $data['nurse_id'];
+            }
+            if ($nurseIds === [] && $session->nurse_id) {
+                $nurseIds[] = (int) $session->nurse_id;
+            }
+            $nurseId = $nurseIds[0] ?? null;
 
+            // Every registration opens an encounter in the "waiting" state so
+            // the patient appears on the clinic board before a doctor starts
+            // the visit from the speaker/start button.
+            $encounter = $this->createRegistrationEncounter(
+                $patient,
+                $branchId,
+                (int) $department->id,
+                $doctorId,
+                $nurseId,
+                $actor,
+                $service ? 'خدمة استقبال: '.$service->name_ar : null,
+            );
+            $queueTicket->update(['encounter_id' => $encounter->id]);
+
+            if ($gross > 0 && $revenueAccount) {
                 $item = $visit->items()->create([
                     'type' => ReceptionVisitItem::TYPE_SERVICE,
                     'reference_id' => $service->id,
@@ -1122,10 +1135,16 @@ class ReceptionController extends Controller
                 'notes' => $data['notes'] ?? null,
             ]);
 
+            // Reuse the encounter opened when the patient was registered instead
+            // of creating a second clinic card for the same visit.
+            $existingEncounter = $receptionVisit->queue_ticket_id
+                ? QueueTicket::query()->find($receptionVisit->queue_ticket_id)?->encounter
+                : null;
+
             $createdItems = [];
             foreach ($lines as $line) {
-                $encounter = null;
-                if ($line['type'] === ReceptionVisitItem::TYPE_SERVICE
+                $encounter = $existingEncounter;
+                if (! $encounter && $line['type'] === ReceptionVisitItem::TYPE_SERVICE
                     && (! empty($line['doctor_id']) || ! empty($line['nurse_id']))) {
                     $encounter = $this->createServiceEncounter(
                         $visit,
@@ -1134,6 +1153,18 @@ class ReceptionController extends Controller
                         $actor,
                         $line['name_ar']
                     );
+                    $existingEncounter = $encounter;
+                } elseif ($encounter && $line['type'] === ReceptionVisitItem::TYPE_SERVICE) {
+                    $assignments = [];
+                    if (! $encounter->doctor_id && ! empty($line['doctor_id'])) {
+                        $assignments['doctor_id'] = (int) $line['doctor_id'];
+                    }
+                    if (! $encounter->nurse_id && ! empty($line['nurse_id'])) {
+                        $assignments['nurse_id'] = (int) $line['nurse_id'];
+                    }
+                    if ($assignments !== []) {
+                        $encounter->update($assignments);
+                    }
                 }
 
                 $createdItems[] = $visit->items()->create([
@@ -2245,6 +2276,32 @@ class ReceptionController extends Controller
      * Create an encounter for a service so the patient appears in the doctor's
      * encounter list inside the same department.
      */
+    private function createRegistrationEncounter(
+        Patient $patient,
+        int $branchId,
+        int $departmentId,
+        ?int $doctorId,
+        ?int $nurseId,
+        $actor,
+        ?string $serviceName = null
+    ): Encounter {
+        $dateKey = now()->format('Ymd');
+
+        return Encounter::create([
+            'encounter_number' => $this->sequences->next('encounter:'.$dateKey, 'ENC-'.$dateKey, 4),
+            'patient_id' => $patient->id,
+            'branch_id' => $branchId,
+            'department_id' => $departmentId,
+            'doctor_id' => $doctorId,
+            'nurse_id' => $nurseId,
+            'type' => Encounter::TYPE_OUTPATIENT,
+            'status' => Encounter::STATUS_OPEN,
+            'started_at' => now(),
+            'chief_complaint' => $serviceName ? 'خدمة استقبال: '.$serviceName : null,
+            'created_by' => $actor->id,
+        ]);
+    }
+
     private function createServiceEncounter(
         ReceptionVisit $visit,
         ?int $doctorId,
@@ -2256,21 +2313,15 @@ class ReceptionController extends Controller
             return null;
         }
 
-        $dateKey = now()->format('Ymd');
-
-        return Encounter::create([
-            'encounter_number' => $this->sequences->next('encounter:'.$dateKey, 'ENC-'.$dateKey, 4),
-            'patient_id' => $visit->patient_id,
-            'branch_id' => $visit->branch_id,
-            'department_id' => $visit->department_id,
-            'doctor_id' => $doctorId,
-            'nurse_id' => $nurseId,
-            'type' => Encounter::TYPE_OUTPATIENT,
-            'status' => Encounter::STATUS_IN_PROGRESS,
-            'started_at' => now(),
-            'chief_complaint' => 'خدمة استقبال: '.$serviceName,
-            'created_by' => $actor->id,
-        ]);
+        return $this->createRegistrationEncounter(
+            Patient::query()->findOrFail($visit->patient_id),
+            (int) $visit->branch_id,
+            (int) $visit->department_id,
+            $doctorId,
+            $nurseId,
+            $actor,
+            $serviceName,
+        );
     }
 
     /**
@@ -3247,13 +3298,24 @@ class ReceptionController extends Controller
 
         $staffUsers = $staffTotals !== []
             ? User::query()
-                ->with('salaryAccount:id,code,name_ar,name_en')
+                ->with(['roles:id,name', 'salaryAccount:id,code,name_ar,name_en'])
                 ->whereIn('id', array_keys($staffTotals))
                 ->get(['id', 'name', 'staff_type', 'specialty', 'salary_mode', 'salary_account_id'])
                 ->keyBy('id')
             : collect();
         foreach ($staffTotals as $staffId => $entry) {
             $staffUser = $staffUsers->get($staffId);
+
+            // Only real clinical staff earn entitlements. Administrative
+            // accounts (e.g. the system manager) must never be listed here.
+            $clinicalRoles = ['doctor', 'medical_director', 'nurse', 'metron'];
+            $isClinical = $staffUser
+                && (in_array($staffUser->staff_type, ['doctor', 'nurse'], true)
+                    || $staffUser->roles->whereIn('name', $clinicalRoles)->isNotEmpty());
+            if (! $isClinical) {
+                continue;
+            }
+
             $byStaff[] = [
                 'id' => (int) $staffId,
                 'name' => $staffUser?->name ?: '—',

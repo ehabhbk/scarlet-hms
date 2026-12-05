@@ -3,6 +3,7 @@
 namespace App\Http\Controllers\Api\V1;
 
 use App\Domains\Dashboard\Services\DashboardService;
+use App\Domains\Identity\Models\User;
 use App\Domains\Reception\Models\ReceptionVisit;
 use App\Domains\Reception\Models\ReceptionVisitItem;
 use App\Domains\Services\Models\Service;
@@ -283,9 +284,27 @@ class ReportController extends Controller
             }
         }
 
-        $users = $staffTotals ? DB::table('users')->whereIn('id', array_keys($staffTotals))->get(['id','name','username','staff_type','specialty'])->keyBy('id') : collect();
-        $rows = collect($staffTotals)->map(function ($v, $id) use ($users) {
+        $users = $staffTotals
+            ? User::query()
+                ->with('roles:id,name')
+                ->whereIn('id', array_keys($staffTotals))
+                ->get(['id', 'name', 'username', 'staff_type', 'specialty'])
+                ->keyBy('id')
+            : collect();
+
+        $clinicalRoles = ['doctor', 'medical_director', 'nurse', 'metron'];
+        $rows = collect($staffTotals)->map(function ($v, $id) use ($users, $clinicalRoles) {
             $u = $users->get($id);
+
+            // Only clinical staff belong in this entitlement report; an
+            // administrative account is never a doctor/nurse by itself.
+            $isClinical = $u
+                && (in_array($u->staff_type, ['doctor', 'nurse'], true)
+                    || $u->roles->whereIn('name', $clinicalRoles)->isNotEmpty());
+            if (! $isClinical) {
+                return null;
+            }
+
             $totalIncome = round((float) ($v['total_income'] ?? 0), 2);
             $entitlement = round((float) ($v['entitlement'] ?? 0), 2);
             return [
@@ -300,7 +319,7 @@ class ReportController extends Controller
                 'entitlement' => $entitlement,
                 'net' => round($totalIncome - $entitlement, 2),
             ];
-        })->sortByDesc('entitlement')->values();
+        })->filter()->sortByDesc('entitlement')->values();
 
         $totals = [
             'patients_count' => (int) $rows->sum('patients_count'),

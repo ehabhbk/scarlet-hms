@@ -524,7 +524,7 @@ class ReceptionWorkflowTest extends ApiTestCase
         $this->assertNull(collect($after['by_payment_method'])->firstWhere('code', 'none'));
     }
 
-    public function test_reception_can_call_a_patient_and_the_public_board_stays_anonymous(): void
+    public function test_reception_can_call_a_patient_and_the_public_board_announces_the_name(): void
     {
         $admin = $this->actingAsRole('hospital_admin');
 
@@ -556,7 +556,9 @@ class ReceptionWorkflowTest extends ApiTestCase
             ->assertJsonPath('data.current.number', $queueLabel)
             ->assertJsonPath('data.current.status', QueueTicket::STATUS_CALLED);
         $this->assertNotNull($board->json('data.current.called_at'));
-        $this->assertStringNotContainsString('Queue Call Patient', json_encode($board->json()));
+        // The display screen now announces the patient by name in Arabic, with
+        // the department and doctor, instead of hiding all identifiers.
+        $this->assertSame('Queue Call Patient', $board->json('data.current.patient_name_ar'));
     }
 
     public function test_reception_reuses_the_same_patient_file_number_for_same_name_and_phone(): void

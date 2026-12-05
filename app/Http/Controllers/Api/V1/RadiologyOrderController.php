@@ -305,7 +305,16 @@ class RadiologyOrderController extends Controller
         }
 
         $paidAmount = round((float) $visitItem->paid_amount, 2);
-        $patientAmount = round((float) ($visitItem->patient_amount ?? $visitItem->net_price ?? $visitItem->price ?? 0), 2);
+        $patientAmount = round((float) ($visitItem->patient_amount ?? 0), 2);
+        $insuranceAmount = round((float) ($visitItem->insurance_amount ?? 0), 2);
+        $netAmount = round((float) ($visitItem->net_price ?? $visitItem->price ?? 0), 2);
+
+        // Legacy items can carry a zero patient/insurance split even though
+        // nothing was actually paid; fall back to the full net price then.
+        if ($patientAmount <= 0.01 && $insuranceAmount <= 0.01 && $netAmount > 0.01) {
+            $patientAmount = $netAmount;
+        }
+
         if ($patientAmount <= 0.01 || $paidAmount + 0.01 >= $patientAmount) {
             return true;
         }

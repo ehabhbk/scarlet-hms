@@ -54,7 +54,7 @@ class EncounterService
                 'doctor_id' => $data['doctor_id'] ?? $actor->id,
                 'appointment_id' => $data['appointment_id'] ?? null,
                 'type' => $data['type'] ?? Encounter::TYPE_OUTPATIENT,
-                'status' => $data['status'] ?? Encounter::STATUS_OPEN,
+                'status' => $data['status'] ?? Encounter::STATUS_IN_PROGRESS,
                 'started_at' => $data['started_at'] ?? now(),
                 'chief_complaint' => $data['chief_complaint'] ?? null,
                 'history' => $data['history'] ?? null,
@@ -93,11 +93,25 @@ class EncounterService
         }
 
         $allowed = [
-            'chief_complaint', 'history', 'examination', 'assessment', 'plan',
-            'disposition', 'doctor_id', 'status',
+            'chief_complaint', 'history', 'history_data', 'examination', 'examination_data',
+            'assessment', 'plan', 'disposition', 'doctor_id', 'status',
         ];
 
+        $wasOpen = $encounter->status === Encounter::STATUS_OPEN;
         $encounter->update(collect($data)->only($allowed)->all());
+
+        // Starting the visit from the clinic moves the linked queue ticket into
+        // service so the waiting screen calls/announces the patient in Arabic.
+        if ($wasOpen && ($data['status'] ?? null) === Encounter::STATUS_IN_PROGRESS) {
+            QueueTicket::query()
+                ->where('encounter_id', $encounter->id)
+                ->whereIn('status', [QueueTicket::STATUS_WAITING, QueueTicket::STATUS_CALLED])
+                ->update([
+                    'status' => QueueTicket::STATUS_IN_PROGRESS,
+                    'started_at' => now(),
+                    'called_at' => DB::raw('COALESCE(called_at, CURRENT_TIMESTAMP)'),
+                ]);
+        }
 
         return $encounter->fresh();
     }

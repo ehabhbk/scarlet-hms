@@ -103,7 +103,7 @@ class AppointmentQueueTest extends ApiTestCase
             ->assertJsonPath('data.priority', 'urgent');
     }
 
-    public function test_public_queue_board_hides_patient_identifiers(): void
+    public function test_public_queue_board_announces_the_patient_name(): void
     {
         $patient = Patient::factory()->create(['first_name_ar' => 'سرية', 'last_name_ar' => 'تامة']);
         $this->actingAsRole('receptionist');
@@ -116,10 +116,10 @@ class AppointmentQueueTest extends ApiTestCase
 
         $response = $this->getJson('/api/v1/public/queues/'.$this->branch->id)->assertOk();
 
-        $payload = json_encode($response->json('data'), JSON_UNESCAPED_UNICODE);
-
-        $this->assertStringNotContainsString('سرية', $payload);
-        $this->assertStringNotContainsString('تامة', $payload);
-        $this->assertStringContainsString('Q001', $payload);
+        // The waiting screen calls the patient by name in Arabic, alongside the
+        // ticket number, department and doctor so people can identify themselves.
+        $this->assertSame('سرية تامة', $response->json('data.current.patient_name_ar'));
+        $this->assertNotNull($response->json('data.current.number'));
+        $this->assertNotNull($response->json('data.current.department_ar'));
     }
 }

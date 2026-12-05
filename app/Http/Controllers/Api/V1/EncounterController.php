@@ -108,12 +108,49 @@ class EncounterController extends Controller
             });
         }
 
+        $this->scopeToViewer($query, $request->user());
+
         $encounters = $query
             ->orderByDesc('started_at')
             ->paginate(min(max($request->integer('per_page', 20), 5), 100))
             ->withQueryString();
 
         return ApiResponse::paginated($encounters, EncounterResource::collection($encounters));
+    }
+
+    /**
+     * Clinical staff only see patients in their own department or patients they
+     * are personally assigned to (as doctor/nurse on a requested service).
+     * Administrative accounts without a clinical role or assignment see none.
+     */
+    private function scopeToViewer($query, ?User $user): void
+    {
+        if (! $user) {
+            $query->whereRaw('1 = 0');
+
+            return;
+        }
+
+        $isClinical = $user->hasRole(['doctor', 'medical_director', 'nurse']);
+
+        $assignedPatientIds = ReceptionVisitItem::query()
+            ->join('reception_visits', 'reception_visits.id', '=', 'reception_visit_items.reception_visit_id')
+            ->where(function ($inner) use ($user) {
+                $inner->where('reception_visit_items.doctor_id', $user->id)
+                    ->orWhere('reception_visit_items.nurse_id', $user->id)
+                    ->orWhereJsonContains('reception_visit_items.nurse_ids', $user->id);
+            })
+            ->select('reception_visits.patient_id');
+
+        $query->where(function ($outer) use ($user, $isClinical, $assignedPatientIds) {
+            $outer->where('doctor_id', $user->id)
+                ->orWhere('nurse_id', $user->id)
+                ->orWhereIn('patient_id', $assignedPatientIds);
+
+            if ($isClinical && $user->department_id) {
+                $outer->orWhere('department_id', $user->department_id);
+            }
+        });
     }
 
     /**
