@@ -121,12 +121,18 @@ Route::prefix('v1')->group(function () {
         Route::post('patients/{patient}/allergies', [PatientController::class, 'storeAllergy'])
             ->middleware('permission:patients.update')
             ->name('api.patients.allergies.store');
+        Route::match(['put', 'patch'], 'patients/{patient}/allergies/{allergy}', [PatientController::class, 'updateAllergy'])
+            ->middleware('permission:patients.update')
+            ->name('api.patients.allergies.update');
         Route::delete('patients/{patient}/allergies/{allergy}', [PatientController::class, 'destroyAllergy'])
             ->middleware('permission:patients.update')
             ->name('api.patients.allergies.destroy');
         Route::post('patients/{patient}/conditions', [PatientController::class, 'storeCondition'])
             ->middleware('permission:patients.update')
             ->name('api.patients.conditions.store');
+        Route::match(['put', 'patch'], 'patients/{patient}/conditions/{condition}', [PatientController::class, 'updateCondition'])
+            ->middleware('permission:patients.update')
+            ->name('api.patients.conditions.update');
         Route::delete('patients/{patient}/conditions/{condition}', [PatientController::class, 'destroyCondition'])
             ->middleware('permission:patients.update')
             ->name('api.patients.conditions.destroy');

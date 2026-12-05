@@ -12,6 +12,7 @@ use App\Domains\Identity\Models\User;
 use App\Domains\Patients\Models\Patient;
 use App\Domains\Scheduling\Models\Appointment;
 use App\Domains\Scheduling\Models\QueueTicket;
+use App\Events\QueueUpdated;
 use App\Support\Permissions;
 use App\Support\Sequences\SequenceService;
 use Illuminate\Support\Facades\DB;
@@ -103,6 +104,8 @@ class EncounterService
         // Starting the visit from the clinic moves the linked queue ticket into
         // service so the waiting screen calls/announces the patient in Arabic.
         if ($wasOpen && ($data['status'] ?? null) === Encounter::STATUS_IN_PROGRESS) {
+            $doctorId = $encounter->doctor_id ?? $actor->id;
+
             QueueTicket::query()
                 ->where('encounter_id', $encounter->id)
                 ->whereIn('status', [QueueTicket::STATUS_WAITING, QueueTicket::STATUS_CALLED])
@@ -110,7 +113,10 @@ class EncounterService
                     'status' => QueueTicket::STATUS_IN_PROGRESS,
                     'started_at' => now(),
                     'called_at' => DB::raw('COALESCE(called_at, CURRENT_TIMESTAMP)'),
+                    'doctor_id' => DB::raw('COALESCE(doctor_id, '.((int) $doctorId).')'),
                 ]);
+
+            event(new QueueUpdated($encounter->branch_id));
         }
 
         return $encounter->fresh();
@@ -199,6 +205,7 @@ class EncounterService
         });
 
         event(new ConsultationCompleted($encounter->fresh(), $actor));
+        event(new QueueUpdated($encounter->branch_id));
 
         return $encounter->fresh()->load(['patient', 'doctor', 'department', 'diagnoses', 'clinicalNotes']);
     }

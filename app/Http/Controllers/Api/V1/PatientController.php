@@ -348,6 +348,18 @@ class PatientController extends Controller
         return ApiResponse::success(null, __('patients.allergy_removed'));
     }
 
+    public function updateAllergy(StorePatientAllergyRequest $request, Patient $patient, PatientAllergy $allergy): JsonResponse
+    {
+        abort_unless($allergy->patient_id === $patient->id, 404);
+
+        $allergy->update($request->validated());
+
+        return ApiResponse::success(
+            new PatientAllergyResource($allergy->fresh()->load('recordedBy:id,name')),
+            __('patients.allergy_updated')
+        );
+    }
+
     public function storeCondition(StorePatientConditionRequest $request, Patient $patient): JsonResponse
     {
         $condition = DB::transaction(fn () => $patient->conditions()->create(array_merge(
@@ -372,5 +384,17 @@ class PatientController extends Controller
         $condition->delete();
 
         return ApiResponse::success(null, __('patients.condition_removed'));
+    }
+
+    public function updateCondition(StorePatientConditionRequest $request, Patient $patient, PatientCondition $condition): JsonResponse
+    {
+        abort_unless($condition->patient_id === $patient->id, 404);
+
+        $condition->update($request->validated());
+
+        return ApiResponse::success(
+            new PatientConditionResource($condition->fresh()->load('recordedBy:id,name')),
+            __('patients.condition_updated')
+        );
     }
 }

@@ -33,6 +33,7 @@ use App\Domains\Scheduling\Models\QueueTicket;
 use App\Domains\Scheduling\Services\QueueService;
 use App\Domains\Services\Models\Service;
 use App\Domains\Settings\Models\Setting;
+use App\Events\QueueUpdated;
 use App\Http\Controllers\Controller;
 use App\Support\Http\ApiResponse;
 use App\Support\Permissions;
@@ -696,7 +697,10 @@ class ReceptionController extends Controller
                 $actor,
                 $service ? 'خدمة استقبال: '.$service->name_ar : null,
             );
-            $queueTicket->update(['encounter_id' => $encounter->id]);
+            $queueTicket->update([
+                'encounter_id' => $encounter->id,
+                'doctor_id' => $doctorId,
+            ]);
 
             if ($gross > 0 && $revenueAccount) {
                 $item = $visit->items()->create([
@@ -737,6 +741,8 @@ class ReceptionController extends Controller
 
             return $visit;
         });
+
+        event(new QueueUpdated($branchId));
 
         return ApiResponse::created($this->receiptPayload($visit), 'Reception visit created.');
     }

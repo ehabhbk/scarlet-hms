@@ -103,6 +103,7 @@ class QueueService
         ]);
 
         event(new QueueAssigned($ticket, $actor));
+        event(new QueueUpdated($ticket->branch_id));
 
         return $ticket->load(['patient', 'department', 'doctor']);
     }
@@ -111,7 +112,8 @@ class QueueService
     {
         if (in_array($ticket->status, [QueueTicket::STATUS_CALLED, QueueTicket::STATUS_IN_PROGRESS], true)) {
             event(new QueueUpdated($ticket->branch_id));
-        return $ticket;
+
+            return $ticket;
         }
 
         if (! in_array($ticket->status, [QueueTicket::STATUS_WAITING, QueueTicket::STATUS_SKIPPED, QueueTicket::STATUS_NO_SHOW], true)) {
@@ -125,6 +127,8 @@ class QueueService
             'called_at' => now(),
             'skip_reason' => null,
         ]);
+
+        event(new QueueUpdated($ticket->branch_id));
 
         return $ticket->fresh(['patient', 'department', 'doctor']);
     }
@@ -160,7 +164,8 @@ class QueueService
     {
         if ($ticket->status === QueueTicket::STATUS_IN_PROGRESS) {
             event(new QueueUpdated($ticket->branch_id));
-        return $ticket;
+
+            return $ticket;
         }
 
         if (! in_array($ticket->status, [QueueTicket::STATUS_CALLED, QueueTicket::STATUS_WAITING], true)) {
@@ -202,6 +207,8 @@ class QueueService
             }
         });
 
+        event(new QueueUpdated($ticket->branch_id));
+
         return $ticket->fresh(['patient', 'department', 'doctor', 'encounter']);
     }
 
@@ -209,7 +216,8 @@ class QueueService
     {
         if ($ticket->status === QueueTicket::STATUS_COMPLETED) {
             event(new QueueUpdated($ticket->branch_id));
-        return $ticket;
+
+            return $ticket;
         }
 
         if (! in_array($ticket->status, [QueueTicket::STATUS_IN_PROGRESS, QueueTicket::STATUS_CALLED], true)) {
@@ -238,6 +246,8 @@ class QueueService
             }
         });
 
+        event(new QueueUpdated($ticket->branch_id));
+
         return $ticket->fresh(['patient', 'department', 'doctor', 'encounter']);
     }
 
@@ -254,6 +264,8 @@ class QueueService
             'skip_reason' => $reason,
         ]);
 
+        event(new QueueUpdated($ticket->branch_id));
+
         return $ticket->fresh();
     }
 
@@ -266,6 +278,8 @@ class QueueService
         }
 
         $ticket->update(['status' => QueueTicket::STATUS_NO_SHOW]);
+
+        event(new QueueUpdated($ticket->branch_id));
 
         return $ticket->fresh();
     }
@@ -282,6 +296,8 @@ class QueueService
             'status' => QueueTicket::STATUS_CALLED,
             'called_at' => now(),
         ]);
+
+        event(new QueueUpdated($ticket->branch_id));
 
         return $ticket->fresh();
     }
@@ -342,8 +358,8 @@ class QueueService
             ->where('branch_id', $branchId)
             ->whereDate('queue_date', $date)
             ->when($shiftId, fn ($q) => $q->where(function ($query) use ($shiftId) {
-                $query->where('reception_shift_id', $shiftId)
-                    ->orWhere('reception_shift_id', 0);
+                $query->whereNull('reception_shift_id')
+                    ->orWhere('reception_shift_id', $shiftId);
             }))
             ->when($departmentId, fn ($q) => $q->where('department_id', $departmentId))
             ->whereIn('status', [

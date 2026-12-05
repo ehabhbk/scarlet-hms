@@ -12,6 +12,8 @@ return [
     'merged_note' => 'تم دمج هذا الملف في :mrn. السبب: :reason',
     'allergy_added' => 'تم تسجيل الحساسية',
     'allergy_removed' => 'تم إزالة الحساسية',
+    'allergy_updated' => 'تم تحديث الحساسية',
     'condition_added' => 'تم تسجيل الحالة المرضية',
     'condition_removed' => 'تم إزالة الحالة المرضية',
+    'condition_updated' => 'تم تحديث الحالة المرضية',
 ];

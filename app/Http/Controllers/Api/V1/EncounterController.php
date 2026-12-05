@@ -45,7 +45,7 @@ class EncounterController extends Controller
     {
         $query = Encounter::query()
             ->with([
-                'patient:id,mrn,first_name_ar,last_name_ar,first_name_en,last_name_en,date_of_birth,gender',
+                'patient:id,mrn,first_name_ar,last_name_ar,first_name_en,last_name_en,date_of_birth,gender,phone,alt_phone,national_id,passport_number',
                 'doctor:id,name,job_title',
                 'department:id,name_ar,name_en',
                 'branch:id,code,name_ar,name_en',

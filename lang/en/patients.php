@@ -12,6 +12,8 @@ return [
     'merged_note' => 'This record was merged into :mrn. Reason: :reason',
     'allergy_added' => 'Allergy recorded',
     'allergy_removed' => 'Allergy removed',
+    'allergy_updated' => 'Allergy updated',
     'condition_added' => 'Condition recorded',
     'condition_removed' => 'Condition removed',
+    'condition_updated' => 'Condition updated',
 ];
