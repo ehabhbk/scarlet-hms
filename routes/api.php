@@ -33,6 +33,12 @@ use App\Http\Controllers\Api\V1\LabOrderItemController;
 use App\Http\Controllers\Api\V1\LabTestController;
 use App\Http\Controllers\Api\V1\MedicationController;
 use App\Http\Controllers\Api\V1\PatientInsuranceController;
+use App\Http\Controllers\Api\V1\PharmacyInventoryController;
+use App\Http\Controllers\Api\V1\PharmacyProcurementController;
+use App\Http\Controllers\Api\V1\PharmacyReportController;
+use App\Http\Controllers\Api\V1\PharmacySalesController;
+use App\Http\Controllers\Api\V1\PharmacyShiftController;
+use App\Http\Controllers\Api\V1\PharmacyStocktakeController;
 use App\Http\Controllers\Api\V1\PrescriptionController;
 use App\Http\Controllers\Api\V1\RadiologyDeviceController;
 use App\Http\Controllers\Api\V1\RadiologyDeviceMessageController;
@@ -343,36 +349,174 @@ Route::prefix('v1')->group(function () {
         |--------------------------------------------------------------------------
         */
         Route::get('medications', [MedicationController::class, 'index'])
-            ->middleware('permission:prescriptions.view')
+            ->middleware('permission:prescriptions.view|pharmacy.view|pharmacy.manage|pharmacy.inventory.view|pharmacy.sales.create')
             ->name('api.medications.index');
         Route::post('medications', [MedicationController::class, 'store'])
-            ->middleware('permission:prescriptions.create')
+            ->middleware('permission:prescriptions.create|pharmacy.manage|pharmacy.inventory.manage')
             ->name('api.medications.store');
         Route::get('medications/{medication}', [MedicationController::class, 'show'])
-            ->middleware('permission:prescriptions.view')
+            ->middleware('permission:prescriptions.view|pharmacy.view|pharmacy.manage|pharmacy.inventory.view|pharmacy.sales.create')
             ->name('api.medications.show');
         Route::match(['put', 'patch'], 'medications/{medication}', [MedicationController::class, 'update'])
-            ->middleware('permission:prescriptions.create')
+            ->middleware('permission:prescriptions.create|pharmacy.manage|pharmacy.inventory.manage')
             ->name('api.medications.update');
         Route::delete('medications/{medication}', [MedicationController::class, 'destroy'])
-            ->middleware('permission:prescriptions.create')
+            ->middleware('permission:prescriptions.create|pharmacy.manage|pharmacy.inventory.manage')
             ->name('api.medications.destroy');
 
         Route::get('prescriptions', [PrescriptionController::class, 'index'])
-            ->middleware('permission:prescriptions.view')
+            ->middleware('permission:prescriptions.view|pharmacy.view|pharmacy.manage')
             ->name('api.prescriptions.index');
         Route::post('prescriptions', [PrescriptionController::class, 'store'])
             ->middleware('permission:prescriptions.create')
             ->name('api.prescriptions.store');
         Route::get('prescriptions/{prescription}', [PrescriptionController::class, 'show'])
-            ->middleware('permission:prescriptions.view')
+            ->middleware('permission:prescriptions.view|pharmacy.view|pharmacy.manage')
             ->name('api.prescriptions.show');
         Route::post('prescriptions/{prescription}/dispense', [PrescriptionController::class, 'dispense'])
-            ->middleware('permission:prescriptions.dispense')
+            ->middleware('permission:prescriptions.dispense|pharmacy.manage|pharmacy.sales.create')
             ->name('api.prescriptions.dispense');
         Route::post('prescriptions/{prescription}/cancel', [PrescriptionController::class, 'cancel'])
-            ->middleware('permission:prescriptions.create')
+            ->middleware('permission:prescriptions.create|pharmacy.manage')
             ->name('api.prescriptions.cancel');
+
+        /*
+        | Pharmacy Inventory
+        */
+        Route::get('pharmacy/warehouses', [PharmacyInventoryController::class, 'warehouses'])
+            ->middleware('permission:pharmacy.view|pharmacy.inventory.view|pharmacy.inventory.manage|pharmacy.purchasing.view')
+            ->name('api.pharmacy.warehouses.index');
+        Route::post('pharmacy/warehouses', [PharmacyInventoryController::class, 'storeWarehouse'])
+            ->middleware('permission:pharmacy.inventory.manage|pharmacy.manage')
+            ->name('api.pharmacy.warehouses.store');
+        Route::match(['put', 'patch'], 'pharmacy/warehouses/{warehouse}', [PharmacyInventoryController::class, 'updateWarehouse'])
+            ->middleware('permission:pharmacy.inventory.manage|pharmacy.manage')
+            ->name('api.pharmacy.warehouses.update');
+
+        Route::get('pharmacy/batches', [PharmacyInventoryController::class, 'batches'])
+            ->middleware('permission:pharmacy.inventory.view|pharmacy.inventory.manage|pharmacy.view|pharmacy.sales.create')
+            ->name('api.pharmacy.batches.index');
+        Route::get('pharmacy/movements', [PharmacyInventoryController::class, 'movements'])
+            ->middleware('permission:pharmacy.inventory.view|pharmacy.view|pharmacy.reports.view')
+            ->name('api.pharmacy.movements.index');
+        Route::post('pharmacy/stock/adjust', [PharmacyInventoryController::class, 'adjust'])
+            ->middleware('permission:pharmacy.inventory.manage|pharmacy.manage')
+            ->name('api.pharmacy.stock.adjust');
+        Route::post('pharmacy/stock/transfer', [PharmacyInventoryController::class, 'transfer'])
+            ->middleware('permission:pharmacy.inventory.manage|pharmacy.manage')
+            ->name('api.pharmacy.stock.transfer');
+        Route::get('pharmacy/alerts', [PharmacyInventoryController::class, 'alerts'])
+            ->middleware('permission:pharmacy.view|pharmacy.inventory.view|pharmacy.reports.view')
+            ->name('api.pharmacy.alerts');
+        Route::get('pharmacy/valuation', [PharmacyInventoryController::class, 'valuation'])
+            ->middleware('permission:pharmacy.inventory.view|pharmacy.view|pharmacy.reports.view')
+            ->name('api.pharmacy.valuation');
+
+        /*
+        | Pharmacy Procurement
+        */
+        Route::get('pharmacy/suppliers', [PharmacyProcurementController::class, 'suppliers'])
+            ->middleware('permission:pharmacy.purchasing.view|pharmacy.purchasing.manage|pharmacy.view')
+            ->name('api.pharmacy.suppliers.index');
+        Route::post('pharmacy/suppliers', [PharmacyProcurementController::class, 'storeSupplier'])
+            ->middleware('permission:pharmacy.purchasing.manage|pharmacy.manage')
+            ->name('api.pharmacy.suppliers.store');
+        Route::match(['put', 'patch'], 'pharmacy/suppliers/{supplier}', [PharmacyProcurementController::class, 'updateSupplier'])
+            ->middleware('permission:pharmacy.purchasing.manage|pharmacy.manage')
+            ->name('api.pharmacy.suppliers.update');
+
+        Route::get('pharmacy/purchase-orders', [PharmacyProcurementController::class, 'orders'])
+            ->middleware('permission:pharmacy.purchasing.view|pharmacy.purchasing.manage|pharmacy.view')
+            ->name('api.pharmacy.purchase_orders.index');
+        Route::post('pharmacy/purchase-orders', [PharmacyProcurementController::class, 'storeOrder'])
+            ->middleware('permission:pharmacy.purchasing.manage|pharmacy.manage')
+            ->name('api.pharmacy.purchase_orders.store');
+        Route::post('pharmacy/purchase-orders/{purchaseOrder}/approve', [PharmacyProcurementController::class, 'approveOrder'])
+            ->middleware('permission:pharmacy.purchasing.manage|pharmacy.manage')
+            ->name('api.pharmacy.purchase_orders.approve');
+        Route::post('pharmacy/purchase-orders/{purchaseOrder}/cancel', [PharmacyProcurementController::class, 'cancelOrder'])
+            ->middleware('permission:pharmacy.purchasing.manage|pharmacy.manage')
+            ->name('api.pharmacy.purchase_orders.cancel');
+
+        Route::get('pharmacy/goods-receipts', [PharmacyProcurementController::class, 'receipts'])
+            ->middleware('permission:pharmacy.purchasing.view|pharmacy.purchasing.manage|pharmacy.inventory.view|pharmacy.view')
+            ->name('api.pharmacy.goods_receipts.index');
+        Route::post('pharmacy/goods-receipts', [PharmacyProcurementController::class, 'storeReceipt'])
+            ->middleware('permission:pharmacy.purchasing.manage|pharmacy.inventory.manage|pharmacy.manage')
+            ->name('api.pharmacy.goods_receipts.store');
+        Route::get('pharmacy/supplier-payments', [PharmacyProcurementController::class, 'supplierPayments'])
+            ->middleware('permission:pharmacy.purchasing.view|pharmacy.purchasing.manage|pharmacy.view')
+            ->name('api.pharmacy.supplier_payments.index');
+        Route::post('pharmacy/supplier-payments', [PharmacyProcurementController::class, 'storeSupplierPayment'])
+            ->middleware('permission:pharmacy.purchasing.manage|pharmacy.manage')
+            ->name('api.pharmacy.supplier_payments.store');
+
+        /*
+        | Pharmacy POS & Returns
+        */
+        Route::get('pharmacy/sales', [PharmacySalesController::class, 'index'])
+            ->middleware('permission:pharmacy.sales.view|pharmacy.sales.create|pharmacy.view|pharmacy.reports.view')
+            ->name('api.pharmacy.sales.index');
+        Route::get('pharmacy/sales/{pharmacySale}', [PharmacySalesController::class, 'show'])
+            ->middleware('permission:pharmacy.sales.view|pharmacy.sales.create|pharmacy.view')
+            ->name('api.pharmacy.sales.show');
+        Route::post('pharmacy/sales', [PharmacySalesController::class, 'store'])
+            ->middleware('permission:pharmacy.sales.create|pharmacy.manage')
+            ->name('api.pharmacy.sales.store');
+        Route::get('pharmacy/sale-returns', [PharmacySalesController::class, 'returns'])
+            ->middleware('permission:pharmacy.sales.return|pharmacy.sales.view|pharmacy.view')
+            ->name('api.pharmacy.sale_returns.index');
+        Route::post('pharmacy/sale-returns', [PharmacySalesController::class, 'storeReturn'])
+            ->middleware('permission:pharmacy.sales.return|pharmacy.manage')
+            ->name('api.pharmacy.sale_returns.store');
+
+        /*
+        | Pharmacy Shifts & Stocktake
+        */
+        Route::get('pharmacy/shifts', [PharmacyShiftController::class, 'index'])
+            ->middleware('permission:pharmacy.shift.manage|pharmacy.sales.view|pharmacy.view')
+            ->name('api.pharmacy.shifts.index');
+        Route::get('pharmacy/shifts/current', [PharmacyShiftController::class, 'current'])
+            ->middleware('permission:pharmacy.shift.manage|pharmacy.sales.create|pharmacy.view')
+            ->name('api.pharmacy.shifts.current');
+        Route::post('pharmacy/shifts/open', [PharmacyShiftController::class, 'open'])
+            ->middleware('permission:pharmacy.shift.manage|pharmacy.manage')
+            ->name('api.pharmacy.shifts.open');
+        Route::post('pharmacy/shifts/{pharmacyShift}/close', [PharmacyShiftController::class, 'close'])
+            ->middleware('permission:pharmacy.shift.manage|pharmacy.manage')
+            ->name('api.pharmacy.shifts.close');
+
+        Route::get('pharmacy/stocktakes', [PharmacyStocktakeController::class, 'index'])
+            ->middleware('permission:pharmacy.stocktake.manage|pharmacy.inventory.view|pharmacy.view')
+            ->name('api.pharmacy.stocktakes.index');
+        Route::get('pharmacy/stocktakes/{stocktake}', [PharmacyStocktakeController::class, 'show'])
+            ->middleware('permission:pharmacy.stocktake.manage|pharmacy.inventory.view|pharmacy.view')
+            ->name('api.pharmacy.stocktakes.show');
+        Route::post('pharmacy/stocktakes', [PharmacyStocktakeController::class, 'store'])
+            ->middleware('permission:pharmacy.stocktake.manage|pharmacy.manage')
+            ->name('api.pharmacy.stocktakes.store');
+        Route::post('pharmacy/stocktakes/{stocktake}/counts', [PharmacyStocktakeController::class, 'recordCounts'])
+            ->middleware('permission:pharmacy.stocktake.manage|pharmacy.manage')
+            ->name('api.pharmacy.stocktakes.counts');
+        Route::post('pharmacy/stocktakes/{stocktake}/approve', [PharmacyStocktakeController::class, 'approve'])
+            ->middleware('permission:pharmacy.manage|pharmacy.stocktake.manage')
+            ->name('api.pharmacy.stocktakes.approve');
+        Route::post('pharmacy/stocktakes/{stocktake}/cancel', [PharmacyStocktakeController::class, 'cancel'])
+            ->middleware('permission:pharmacy.stocktake.manage|pharmacy.manage')
+            ->name('api.pharmacy.stocktakes.cancel');
+
+        /*
+        | Pharmacy Dashboard, Reports & Export
+        */
+        Route::get('pharmacy/dashboard', [PharmacyReportController::class, 'dashboard'])
+            ->middleware('permission:pharmacy.view|pharmacy.reports.view|pharmacy.manage')
+            ->name('api.pharmacy.dashboard');
+        Route::get('pharmacy/reports', [PharmacyReportController::class, 'analytics'])
+            ->middleware('permission:pharmacy.reports.view|pharmacy.view|pharmacy.manage')
+            ->name('api.pharmacy.reports');
+        Route::get('pharmacy/reports/export', [PharmacyReportController::class, 'export'])
+            ->middleware('permission:pharmacy.reports.view|pharmacy.view|pharmacy.manage')
+            ->name('api.pharmacy.reports.export');
 
         /*
         |--------------------------------------------------------------------------
